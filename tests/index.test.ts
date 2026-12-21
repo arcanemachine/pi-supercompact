@@ -757,16 +757,16 @@ describe("configuration and live-session permission", () => {
         {
           "pi-supercompact": {
             agentRequestsAllowed: true,
-            supercompact: {
+            automatic: {
               enabled: true,
-              thresholdPercent: 70,
-              forceThresholdPercent: 90,
+              prepareAtPercent: 70,
+              forceAtPercent: 90,
             },
           },
         },
         {
           "pi-supercompact": {
-            supercompact: { thresholdPercent: 75 },
+            automatic: { prepareAtPercent: 75 },
           },
         },
         true,
@@ -775,8 +775,8 @@ describe("configuration and live-session permission", () => {
       permission: "allowed-noconfirm",
       automatic: {
         enabled: true,
-        thresholdPercent: 75,
-        forceThresholdPercent: 90,
+        prepareAtPercent: 75,
+        forceAtPercent: 90,
       },
     });
   });
@@ -794,7 +794,7 @@ describe("configuration and live-session permission", () => {
   it("requires enabled when automatic settings have no inherited value", () => {
     expect(
       resolveConfiguredPolicy(
-        { "pi-supercompact": { supercompact: { thresholdPercent: 70 } } },
+        { "pi-supercompact": { automatic: { prepareAtPercent: 70 } } },
         {},
         false,
       ),
@@ -802,13 +802,35 @@ describe("configuration and live-session permission", () => {
       permission: "denied",
       automatic: {
         enabled: false,
-        thresholdPercent: 80,
-        forceThresholdPercent: 90,
+        prepareAtPercent: 80,
+        forceAtPercent: 90,
       },
     });
   });
 
   it("inherits enabled for a partial trusted project automatic namespace", () => {
+    expect(
+      resolveConfiguredPolicy(
+        {
+          "pi-supercompact": {
+            automatic: {
+              enabled: true,
+              prepareAtPercent: 70,
+              forceAtPercent: 90,
+            },
+          },
+        },
+        { "pi-supercompact": { automatic: { prepareAtPercent: 75 } } },
+        true,
+      ).automatic,
+    ).toEqual({
+      enabled: true,
+      prepareAtPercent: 75,
+      forceAtPercent: 90,
+    });
+  });
+
+  it("ignores the removed legacy supercompact namespace", () => {
     expect(
       resolveConfiguredPolicy(
         {
@@ -820,13 +842,16 @@ describe("configuration and live-session permission", () => {
             },
           },
         },
-        { "pi-supercompact": { supercompact: { thresholdPercent: 75 } } },
+        {},
         true,
-      ).automatic,
+      ),
     ).toEqual({
-      enabled: true,
-      thresholdPercent: 75,
-      forceThresholdPercent: 90,
+      permission: "denied",
+      automatic: {
+        enabled: false,
+        prepareAtPercent: 80,
+        forceAtPercent: 90,
+      },
     });
   });
 
@@ -3102,16 +3127,16 @@ describe("stable-schema runtime gates", () => {
 
 describe("automatic supercompact", () => {
   const automaticConfig = JSON.stringify({
-    supercompact: {
+    automatic: {
       enabled: true,
-      thresholdPercent: 80,
-      forceThresholdPercent: 90,
+      prepareAtPercent: 80,
+      forceAtPercent: 90,
     },
   });
 
   it("registers both process flags and defaults enabled policy thresholds", () => {
     const harness = createHarness({
-      globalConfig: '{"supercompact":{"enabled":true}}',
+      globalConfig: '{"automatic":{"enabled":true}}',
     });
     expect(harness.pi.registerFlag).toHaveBeenCalledWith("supercompact-auto", {
       type: "boolean",
@@ -3305,15 +3330,15 @@ describe("automatic supercompact", () => {
   });
 
   it("fails closed for invalid automatic configuration", () => {
-    for (const supercompact of [
+    for (const automatic of [
       true,
       { enabled: "yes" },
-      { enabled: true, thresholdPercent: 90, forceThresholdPercent: 80 },
-      { enabled: true, thresholdPercent: 0 },
-      { enabled: true, forceThresholdPercent: Number.POSITIVE_INFINITY },
+      { enabled: true, prepareAtPercent: 90, forceAtPercent: 80 },
+      { enabled: true, prepareAtPercent: 0 },
+      { enabled: true, forceAtPercent: Number.POSITIVE_INFINITY },
     ]) {
       const harness = createHarness({
-        globalConfig: JSON.stringify({ supercompact }),
+        globalConfig: JSON.stringify({ automatic }),
         contextUsage: { tokens: 90, contextWindow: 100, percent: 90 },
       });
       harness.triggerTurnEnd();

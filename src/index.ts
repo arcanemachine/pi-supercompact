@@ -24,10 +24,10 @@ const STATUS_KEY = "pi-supercompact";
 const LEGACY_SUMMARY_PLACEHOLDER =
   "Super-summary prepared; compacting context.";
 const MAX_WORKFLOW_ATTEMPTS = 3;
-const DEFAULT_THRESHOLD_PERCENT = 80;
-const DEFAULT_FORCE_THRESHOLD_PERCENT = 90;
+const DEFAULT_PREPARE_AT_PERCENT = 80;
+const DEFAULT_FORCE_AT_PERCENT = 90;
 const INVALID_THRESHOLDS_MESSAGE =
-  "supercompact thresholds must be between 0 and 100, with thresholdPercent below forceThresholdPercent";
+  "automatic supercompact thresholds must be between 0 and 100, with prepareAtPercent below forceAtPercent";
 const USAGE =
   "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]";
 
@@ -170,8 +170,8 @@ interface DecisionToolDetails {
 
 interface AutomaticPolicy {
   enabled: boolean;
-  thresholdPercent: number;
-  forceThresholdPercent: number;
+  prepareAtPercent: number;
+  forceAtPercent: number;
 }
 
 interface ConfiguredPolicy {
@@ -245,7 +245,7 @@ function readAgentRequestConfig(
   const recognizedProperties = [
     "agentRequestsAllowed",
     "agentRequestsRequireConfirmation",
-    "supercompact",
+    "automatic",
   ];
   if (!recognizedProperties.some((property) => property in namespace)) {
     return { kind: "absent" };
@@ -263,25 +263,21 @@ function readAgentRequestConfig(
     }
   }
 
-  const supercompact = namespace.supercompact;
-  if (supercompact !== undefined && !isRecord(supercompact)) {
+  const automatic = namespace.automatic;
+  if (automatic !== undefined && !isRecord(automatic)) {
     return {
       kind: "invalid",
-      error: `${sourceLabel}.supercompact must be an object`,
+      error: `${sourceLabel}.automatic must be an object`,
     };
   }
-  if (isRecord(supercompact)) {
-    for (const property of [
-      "enabled",
-      "thresholdPercent",
-      "forceThresholdPercent",
-    ]) {
-      if (!(property in supercompact)) continue;
-      const value = supercompact[property];
+  if (isRecord(automatic)) {
+    for (const property of ["enabled", "prepareAtPercent", "forceAtPercent"]) {
+      if (!(property in automatic)) continue;
+      const value = automatic[property];
       if (property === "enabled" && typeof value !== "boolean") {
         return {
           kind: "invalid",
-          error: `${sourceLabel}.supercompact.enabled must be true or false`,
+          error: `${sourceLabel}.automatic.enabled must be true or false`,
         };
       }
       if (
@@ -290,7 +286,7 @@ function readAgentRequestConfig(
       ) {
         return {
           kind: "invalid",
-          error: `${sourceLabel}.supercompact.${property} must be a finite number`,
+          error: `${sourceLabel}.automatic.${property} must be a finite number`,
         };
       }
     }
@@ -308,17 +304,17 @@ function readAgentRequestConfig(
               namespace.agentRequestsRequireConfirmation,
           }
         : {}),
-      ...(isRecord(supercompact)
+      ...(isRecord(automatic)
         ? {
             automatic: {
-              ...(typeof supercompact.enabled === "boolean"
-                ? { enabled: supercompact.enabled }
+              ...(typeof automatic.enabled === "boolean"
+                ? { enabled: automatic.enabled }
                 : {}),
-              ...(typeof supercompact.thresholdPercent === "number"
-                ? { thresholdPercent: supercompact.thresholdPercent }
+              ...(typeof automatic.prepareAtPercent === "number"
+                ? { prepareAtPercent: automatic.prepareAtPercent }
                 : {}),
-              ...(typeof supercompact.forceThresholdPercent === "number"
-                ? { forceThresholdPercent: supercompact.forceThresholdPercent }
+              ...(typeof automatic.forceAtPercent === "number"
+                ? { forceAtPercent: automatic.forceAtPercent }
                 : {}),
             },
           }
@@ -332,8 +328,8 @@ function defaultConfiguredPolicy(): ConfiguredPolicy {
     permission: "denied",
     automatic: {
       enabled: false,
-      thresholdPercent: DEFAULT_THRESHOLD_PERCENT,
-      forceThresholdPercent: DEFAULT_FORCE_THRESHOLD_PERCENT,
+      prepareAtPercent: DEFAULT_PREPARE_AT_PERCENT,
+      forceAtPercent: DEFAULT_FORCE_AT_PERCENT,
     },
   };
 }
@@ -360,18 +356,17 @@ function policyFromConfig(
   }
   const automatic = {
     enabled: config.automatic?.enabled ?? false,
-    thresholdPercent:
-      config.automatic?.thresholdPercent ?? DEFAULT_THRESHOLD_PERCENT,
-    forceThresholdPercent:
-      config.automatic?.forceThresholdPercent ??
-      DEFAULT_FORCE_THRESHOLD_PERCENT,
+    prepareAtPercent:
+      config.automatic?.prepareAtPercent ?? DEFAULT_PREPARE_AT_PERCENT,
+    forceAtPercent:
+      config.automatic?.forceAtPercent ?? DEFAULT_FORCE_AT_PERCENT,
   };
   if (
-    automatic.thresholdPercent <= 0 ||
-    automatic.thresholdPercent >= 100 ||
-    automatic.forceThresholdPercent <= 0 ||
-    automatic.forceThresholdPercent >= 100 ||
-    automatic.thresholdPercent >= automatic.forceThresholdPercent
+    automatic.prepareAtPercent <= 0 ||
+    automatic.prepareAtPercent >= 100 ||
+    automatic.forceAtPercent <= 0 ||
+    automatic.forceAtPercent >= 100 ||
+    automatic.prepareAtPercent >= automatic.forceAtPercent
   ) {
     return undefined;
   }
@@ -855,8 +850,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   let configuredPermission: ConfiguredPermission = "denied";
   let configuredAutomatic: AutomaticPolicy = {
     enabled: false,
-    thresholdPercent: DEFAULT_THRESHOLD_PERCENT,
-    forceThresholdPercent: DEFAULT_FORCE_THRESHOLD_PERCENT,
+    prepareAtPercent: DEFAULT_PREPARE_AT_PERCENT,
+    forceAtPercent: DEFAULT_FORCE_AT_PERCENT,
   };
   let sessionPermissionOverride: SessionPermissionOverride | undefined;
   let sessionAutomaticOverride: SessionAutomaticOverride | undefined;
@@ -2003,13 +1998,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const usage = ctx.getContextUsage();
     if (!usage || usage.tokens === null || usage.percent === null) return;
 
-    if (usage.percent < configuredAutomatic.thresholdPercent) {
+    if (usage.percent < configuredAutomatic.prepareAtPercent) {
       resetAutomaticThresholds();
       return;
     }
 
-    const forceReached =
-      usage.percent >= configuredAutomatic.forceThresholdPercent;
+    const forceReached = usage.percent >= configuredAutomatic.forceAtPercent;
     if (
       request ||
       confirmationId ||

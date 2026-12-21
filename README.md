@@ -57,9 +57,9 @@ Automatic controls affect only percentage-triggered work. Agent-driven controls 
 
 Automatic supercompact is off by default. When enabled, it checks context usage after each completed assistant turn:
 
-- At 80%, it starts the same careful preparation as `/supercompact run`.
-- At 90%, it skips unfinished automatic preparation and starts the same immediate summary as `/supercompact force`.
-- If usage first reaches 90%, it takes the force path directly.
+- At `prepareAtPercent` (default 80%), it starts the same careful preparation as `/supercompact run`.
+- At `forceAtPercent` (default 90%), it skips unfinished automatic preparation and starts the same immediate summary as `/supercompact force`.
+- If usage first reaches the force threshold, it takes the force path directly.
 - Automatic work does not open a confirmation dialog. `/supercompact abort` can cancel it before Pi starts native compaction.
 - Automatic prompts identify the threshold trigger rather than treating it as a user request. They preserve momentum: they prefer `continue` for clearly unfinished authorized work, retain the active objective and one exact next action, and stop only when work is complete, blocked, awaiting input or approval, or unsafe to continue.
 - Each threshold is tried once until usage falls below the soft threshold or compaction completes. An abort or failure does not retry immediately.
@@ -138,10 +138,10 @@ Persistent request permission, optional confirmation, and automatic supercompact
   "pi-supercompact": {
     "agentRequestsAllowed": true,
     "agentRequestsRequireConfirmation": false,
-    "supercompact": {
+    "automatic": {
       "enabled": true,
-      "thresholdPercent": 80,
-      "forceThresholdPercent": 90
+      "prepareAtPercent": 80,
+      "forceAtPercent": 90
     }
   }
 }
@@ -155,7 +155,7 @@ settings are ignored for untrusted projects.
 - `agentRequestsAllowed` defaults to `false` and is the only property that grants persistent agent-driven permission.
 - `agentRequestsRequireConfirmation` defaults to `false`. Set it to `true` to opt configured agent-driven requests into the final TUI or RPC confirmation dialog. It does not grant permission by itself.
 - `requireConfirmation` is no longer recognized or used.
-- `supercompact` is optional. It enables automatic supercompact only when `enabled` is `true`. Its thresholds default to 80 and 90 when omitted. They must be finite percentages above 0 and below 100, with `thresholdPercent` below `forceThresholdPercent`.
+- `automatic` is optional. It enables automatic supercompact only when `enabled` is `true`. `prepareAtPercent` and `forceAtPercent` default to 80 and 90 when omitted. They must be finite percentages above 0 and below 100, with `prepareAtPercent` below `forceAtPercent`.
 
 For one Pi process, `--supercompact-auto` enables automatic supercompact and `--no-supercompact-auto` disables it. If both are supplied, the negative flag wins. Live `/supercompact auto-enable` or `/supercompact auto-disable` settings override flags; flags override trusted project or global configuration. These controls affect automatic triggering only, not the extension's tools or manual `/supercompact` commands.
 
@@ -169,7 +169,7 @@ Prepared `run` never opens a confirmation dialog—the command is the authorizat
 
 `/supercompact agent-driven-allow` explicitly overrides configured permission for the live session and proceeds without a dialog. `/supercompact agent-driven-allow-once` overlays configured or live-session permission for one successfully queued request without mutating it. `/supercompact agent-driven-deny` blocks unprepared requests but does not prevent the user from creating a later one-off `run` or one-shot permission. `/supercompact force` always remains immediate and dialog-free, as does a prepared `run`.
 
-A recognized property with a non-boolean value makes that configuration invalid; invalid configuration fails closed to denied agent-driven requests and warns when UI is available.
+A recognized property with an invalid type or value makes that configuration invalid; invalid configuration fails closed to denied agent-driven requests and warns when UI is available.
 
 ## Stable tools and authorization
 

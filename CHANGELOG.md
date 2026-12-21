@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Simplify automatic supercompact configuration to `pi-supercompact.automatic` with `enabled`, `prepareAtPercent`, and `forceAtPercent`. The previous `supercompact` object and `thresholdPercent`/`forceThresholdPercent` keys are no longer recognized.
+
 ## 0.5.4 - 2026-09-10
 
 - Order continuation flags alphabetically, with each shorthand before its long form, in command usage, documentation, and autocomplete.
