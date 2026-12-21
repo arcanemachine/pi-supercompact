@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-21
+
 - Simplify automatic supercompact configuration to `pi-supercompact.automatic` with `enabled`, `prepareAtPercent`, and `forceAtPercent`. The previous `supercompact` object and `thresholdPercent`/`forceThresholdPercent` keys are no longer recognized.
 
 ## 0.5.4 - 2026-09-10
