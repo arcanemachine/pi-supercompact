@@ -307,3 +307,7 @@ npm pack --dry-run
 ```
 
 The package is source-loaded by Pi from `src/index.ts`; no compiled runtime artifact is required.
+
+## License
+
+MIT. See [LICENSE.md](./LICENSE.md).
