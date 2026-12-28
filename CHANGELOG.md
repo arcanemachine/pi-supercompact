@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 - 2026-12-28
+
+- Trim supercompact tool descriptions, parameter descriptions, preparation/decision/summary prompts, and continuation messages to reduce prompt size.
 
 ## 0.6.0 - 2026-12-21
 
