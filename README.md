@@ -204,13 +204,13 @@ This also disables Pi's automatic overflow recovery. If supercompact is aborted 
 
 The hidden preparation prompt asks the agent to:
 
-- re-read applicable plans, instructions, user-facing documentation, and directly referenced durable sources;
-- compare them with actual scoped state and focused verification when applicable;
-- correct scoped staleness without broadening the task;
-- finish only authorized work that needs no new input;
-- surface blockers, questions, approvals, credentials, or decisions;
-- verify or persist completed work when applicable and follow scoped rules;
-- establish `continue` or `stop` and one exact immediate next action.
+- re-read applicable plans, instructions, documentation, and referenced durable sources;
+- compare them with actual scoped state and focused verification;
+- fix scoped staleness introduced by active work without broadening the task;
+- finish only already-authorized, safe work that needs no user input;
+- surface blockers and ask and wait when user input is needed;
+- verify or persist completed work as required;
+- establish `continue` or `stop` and one exact next action that is authorized and needs no user input.
 
 The confirmation dialog whitespace-normalizes agent-created values—the next action and additional summary context—and limits them to the first 10 words plus `…` when longer. Major blocks are separated by one blank line. The complete values remain unchanged in workflow state, the canonical summary prompt, restored context, and continuation metadata, and user-supplied run context always travels in full through the same paths even though it never appears in a dialog.
 
