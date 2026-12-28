@@ -1995,9 +1995,7 @@ describe("final confirmation", () => {
   it("36. authorized continue may conservatively downgrade to stop", async () => {
     const harness = createHarness();
     const request = await beginPreparedSummary(harness);
-    expect(request.content).toContain(
-      "Recorded continuation: continue",
-    );
+    expect(request.content).toContain("Recorded continuation: continue");
     await recordSummaryDecision(harness, "stop");
   });
 });
@@ -2038,9 +2036,7 @@ describe("force path", () => {
       const harness = createHarness();
       await harness.command().handler(`force --${continuation}`, harness.ctx);
       const decision = await beginDecision(harness);
-      expect(decision.content).toContain(
-        `User set --${continuation}`,
-      );
+      expect(decision.content).toContain(`User set --${continuation}`);
       await expect(
         recordDecision(harness, continuation === "stop" ? "continue" : "stop"),
       ).rejects.toThrow(`explicit --${continuation} flag`);
