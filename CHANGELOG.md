@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 - 2026-12-30
+
+- Show Pi's spinner with `Compacting…` instead of the summary text while it is written. Afterwards, open or close the summary with `Ctrl+O` on Pi's `[compaction]` row.
+- Show the full text in the chat if the summary reply is aborted or fails, compaction fails, or Pi writes its own summary.
+- Require Pi 1.5.1 or later.
+
 ## 0.7.0 - 2026-12-30
 
 - Run one summary request per supercompaction instead of two, making compaction faster, using fewer tokens, and avoiding an outdated second summary. Pi still writes its own summary if the supercompact summary has no `Next action` section.
