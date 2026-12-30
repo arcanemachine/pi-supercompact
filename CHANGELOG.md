@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - 2026-12-30
 
 - Run one summary request per supercompaction instead of two, making compaction faster, using fewer tokens, and avoiding an outdated second summary. Pi still writes its own summary if the supercompact summary has no `Next action` section.
 - Point the post-compaction message to `$PI_SESSION_FILE` in saved sessions so the agent can search the full earlier transcript when a detail is missing.
