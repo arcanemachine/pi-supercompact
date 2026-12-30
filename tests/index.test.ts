@@ -74,6 +74,7 @@ function createHarness(options: HarnessOptions = {}) {
   const flags = new Map<string, boolean>(Object.entries(options.flags ?? {}));
   let contextUsage = options.contextUsage;
   let entryRenderer: any;
+  let transformer: any;
   const tools = new Map<string, any>();
   const sessionEntries: any[] = [];
   let activeTools = ["read", "bash"];
@@ -101,6 +102,10 @@ function createHarness(options: HarnessOptions = {}) {
       ) {
         activeTools = activeTools.filter((name) => name !== value.name);
       }
+    }),
+    registerMarkdownTransformer: vi.fn((value: any, transformerOptions) => {
+      expect(transformerOptions).toEqual({ messageTypes: ["assistant"] });
+      transformer = value;
     }),
     registerEntryRenderer: vi.fn((_customType: string, renderer: any) => {
       entryRenderer = renderer;
@@ -138,6 +143,7 @@ function createHarness(options: HarnessOptions = {}) {
       confirm: vi.fn().mockResolvedValue(options.confirmed ?? true),
       setStatus: vi.fn(),
       setWorkingMessage: vi.fn(),
+      setHiddenThinkingLabel: vi.fn(),
     },
     compact: vi.fn(),
     abort: vi.fn(),
@@ -180,6 +186,9 @@ function createHarness(options: HarnessOptions = {}) {
     },
     registeredTools: () => [...tools.values()],
     entryRenderer: () => entryRenderer,
+    shown: (text: string, isStreaming = false): string =>
+      transformer(text, { messageType: "assistant", isStreaming }),
+    sessionEntries,
     flags: () => flags,
     messages: (customType: string) =>
       sendMessage.mock.calls
@@ -2674,6 +2683,85 @@ describe("preserved workflow regressions", () => {
       expect(complete(harness, summary).content).not.toContain(
         "$PI_SESSION_FILE",
       );
+    });
+  });
+
+  describe("summary display", () => {
+    const summary = "## State\nLong.\n\n## Next action\n\nWait.";
+    const compacted = (
+      harness: ReturnType<typeof createHarness>,
+      text: string,
+    ) => {
+      harness.sessionEntries.push({ type: "compaction", summary: text });
+      harness.handlers.get("session_compact")?.({}, harness.ctx);
+    };
+    const captured = async (text = summary) => {
+      const harness = createHarness();
+      await beginForceSummary(harness, "", "stop");
+      await recordSummaryDecision(harness, "stop", { text });
+      return harness;
+    };
+
+    it("hides the summary while it is written and once it is captured", async () => {
+      const harness = createHarness();
+      expect(harness.shown("Hi", true)).toBe("Hi");
+      const ready = await captured();
+      expect(ready.shown("## Sta", true)).toBe("");
+      expect(ready.ctx.ui.setWorkingMessage).toHaveBeenCalledWith(
+        "Compacting…",
+      );
+      expect(ready.shown(`${summary}\n`)).toBe("");
+      expect(ready.shown("Earlier reply")).toBe("Earlier reply");
+    });
+
+    it("keeps it hidden after compaction and reload, but not on a branch without it", async () => {
+      const harness = await captured();
+      harness.handlers.get("agent_settled")?.({}, harness.ctx);
+      compacted(harness, summary);
+      expect(harness.shown(summary)).toBe("");
+      harness.ctx.compact.mock.calls[0][0].onComplete({ summary });
+      expect(harness.shown(summary)).toBe("");
+      expect(harness.ctx.ui.setHiddenThinkingLabel).not.toHaveBeenCalled();
+
+      harness.handlers.get("session_shutdown")?.({}, harness.ctx);
+      expect(harness.shown(summary)).toBe(summary);
+      harness.handlers.get("session_start")?.(
+        { reason: "reload" },
+        harness.ctx,
+      );
+      expect(harness.shown(summary)).toBe("");
+
+      harness.ctx.sessionManager.getBranch.mockReturnValue([]);
+      harness.handlers.get("session_tree")?.({}, harness.ctx);
+      expect(harness.shown(summary)).toBe(summary);
+    });
+
+    it("shows it when Pi used another summary", async () => {
+      const harness = await captured();
+      harness.handlers.get("agent_settled")?.({}, harness.ctx);
+      compacted(harness, "Pi's summary");
+      expect(harness.shown(summary)).toBe(summary);
+    });
+
+    it("shows it again when compaction fails", async () => {
+      const harness = await captured();
+      harness.handlers.get("agent_settled")?.({}, harness.ctx);
+      expect(harness.shown(summary)).toBe("");
+      harness.ctx.ui.setHiddenThinkingLabel.mockImplementation(() => {
+        expect(harness.shown(summary)).toBe(summary);
+      });
+      harness.ctx.compact.mock.calls[0][0].onError(new Error("no"));
+      expect(harness.ctx.ui.setHiddenThinkingLabel).toHaveBeenCalledOnce();
+    });
+
+    it("shows a partial summary when the reply is aborted", async () => {
+      const harness = createHarness();
+      await beginForceSummary(harness, "", "stop");
+      harness.handlers.get("message_end")?.(
+        assistantMessage("Partial", [], "aborted"),
+        harness.ctx,
+      );
+      expect(harness.shown("Partial")).toBe("Partial");
     });
   });
 

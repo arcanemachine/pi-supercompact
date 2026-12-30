@@ -12,7 +12,7 @@ It provides a focused pre-compaction checkpoint, optional automatic supercompact
 
 ## Requirements
 
-- Pi 0.80.10 or later
+- Pi 1.5.1 or later
 - Node.js 22.19.0 or later for package development
 
 ## Installation
@@ -133,6 +133,8 @@ These commands update or arm session-local permission and never write configurat
 
 Supercompact writes one summary instead of two: Pi uses it directly while still dropping older messages and keeping recent ones. If that summary looks incomplete (missing a `Next action` section), Pi writes its own summary as well. In saved sessions, the full earlier conversation remains on disk and the agent is told where to search it if a detail is missing. Plain `/compact` and Pi's automatic compaction are unchanged.
 
+While the summary is written, the chat shows Pi's spinner with `Compacting…` instead of the text. Afterwards, the summary is in Pi's `[compaction]` row, which opens and closes with `Ctrl+O`. If the summary reply is aborted or fails, compaction fails, or Pi writes its own summary, the full text shows in the chat instead.
+
 ## Configuration
 
 Persistent request permission, optional confirmation, and automatic supercompact use the `pi-supercompact` namespace in Pi's `settings.json` files:
@@ -229,7 +231,7 @@ An explicit `--continue` or `--stop` flag does not remove the dedicated decision
 1. Queues a short, dedicated continuation-decision turn.
 2. Records a schema-validated `continue` or `stop` decision through the internal tool, with no other tool calls allowed.
 3. Queues a separate full-context canonical-summary turn.
-4. Keeps the generated handoff as ordinary assistant Markdown; this turn accepts no tool calls.
+4. Writes the handoff as ordinary assistant Markdown, hidden in the TUI but kept in the session; this turn accepts no tool calls.
 5. Runs Pi's compaction with that summary once valid summary prose settles.
 6. Sends a short hidden message with any authorized preparation details, the next action, and where to find the earlier transcript (in saved sessions).
 7. Continues once or waits according to the validated decision.

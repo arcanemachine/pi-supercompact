@@ -851,6 +851,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   });
 
   let request: SupercompactRequest | undefined;
+  /** Shown by Pi's expandable compaction row, so the reply need not repeat it. */
+  let latestCompactionSummary: string | undefined;
   let configuredPermission: ConfiguredPermission = "denied";
   let configuredAutomatic: AutomaticPolicy = {
     enabled: false,
@@ -868,6 +870,33 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   let confirmationRevoked = false;
   const abortedConfirmationIds = new Set<string>();
   const activeDecisionToolCallIds = new Set<string>();
+
+  const refreshLatestCompactionSummary = (ctx: ExtensionContext): void => {
+    latestCompactionSummary = ctx.sessionManager
+      .getBranch()
+      .flatMap((entry) => (entry.type === "compaction" ? [entry.summary] : []))
+      .at(-1)
+      ?.trim();
+  };
+
+  // Display only: the session and the model keep the full reply. A reply that
+  // is aborted, fails or is not used by the compaction shows when it ends.
+  pi.registerMarkdownTransformer(
+    (markdown, { isStreaming }) => {
+      if (isStreaming) {
+        return request?.phase === "awaiting-summary" ? "" : markdown;
+      }
+      const text = markdown.trim();
+      const pending =
+        request && !request.compactionCompleted
+          ? request.summary?.trim()
+          : undefined;
+      return text && (text === pending || text === latestCompactionSummary)
+        ? ""
+        : markdown;
+    },
+    { messageTypes: ["assistant"] },
+  );
 
   const effectivePermission = (): AgentPermission =>
     sessionPermissionOverride ?? configuredPermission;
@@ -1104,8 +1133,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   };
 
   const fail = (ctx: ExtensionContext, message: string): void => {
+    const hidSummary = Boolean(request?.summary);
     clearDecisionState(ctx);
     request = undefined;
+    // Pi has no plain redraw call; this one redraws replies, so the hidden
+    // summary appears.
+    if (hidSummary && ctx.hasUI) ctx.ui.setHiddenThinkingLabel();
     confirmationAbortController?.abort();
     confirmationId = undefined;
     confirmationAbortController = undefined;
@@ -1780,7 +1813,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     );
   };
 
+  pi.on("session_tree", (_event, ctx) => {
+    refreshLatestCompactionSummary(ctx);
+  });
+
   pi.on("session_start", (event, ctx) => {
+    refreshLatestCompactionSummary(ctx);
     const canceledPreparation = Boolean(
       (preparationGrant && !preparationGrant.consumed) || confirmationId,
     );
@@ -1824,6 +1862,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
+    latestCompactionSummary = undefined;
     const canceledPreparation = Boolean(
       (preparationGrant && !preparationGrant.consumed) || confirmationId,
     );
@@ -2080,7 +2119,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       requestIdFromDetails(event.message.details) === request.id
     ) {
       request.phase = "awaiting-summary";
-      setWorkingMessage(ctx, "Summarizing…");
+      setWorkingMessage(ctx, "Compacting…");
       return;
     }
 
@@ -2138,6 +2177,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_compact", (_event, ctx) => {
+    refreshLatestCompactionSummary(ctx);
     resetAutomaticThresholds();
     if (request) {
       request.compactionCompleted = true;
