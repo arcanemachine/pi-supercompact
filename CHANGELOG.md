@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep the preparation prompt in context until supercompaction finishes, so the summary request reuses the prompt cache.
+
 ## 0.6.1 - 2026-12-28
 
 - Trim supercompact tool descriptions, parameter descriptions, preparation/decision/summary prompts, and continuation messages to reduce prompt size.

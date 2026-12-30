@@ -1820,8 +1820,11 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       request?.phase === "awaiting-summary"
         ? request.id
         : undefined;
+    // Keep the preparation prompt until the request finishes. Removing it when
+    // the request starts would change the history before the preparation work,
+    // and the summary request would miss the prompt cache.
     const activePreparationId =
-      preparationGrant && !preparationGrant.consumed && !request
+      preparationGrant && (request || !preparationGrant.consumed)
         ? preparationGrant.id
         : undefined;
     const preserveActiveDecisionArtifacts =

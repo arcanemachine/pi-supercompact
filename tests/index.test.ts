@@ -1847,6 +1847,24 @@ describe("preparation", () => {
     );
     expect(filtered.messages).toEqual([substantive, activeContext]);
   });
+
+  it("keeps the preparation prompt in place until the request finishes", async () => {
+    const harness = createHarness();
+    const prompt = customMessage(await beginPreparation(harness)).message;
+    const work = assistantMessage("Preparation work").message;
+    const filter = () =>
+      harness.handlers.get("context")?.(
+        { type: "context", messages: [prompt, work] },
+        harness.ctx,
+      );
+
+    await confirmPreparation(harness);
+    // No change, so the summary request reuses the cached history.
+    expect(filter()).toBeUndefined();
+
+    await harness.command().handler("abort", harness.ctx);
+    expect(filter().messages).toEqual([work]);
+  });
 });
 
 describe("final confirmation", () => {
