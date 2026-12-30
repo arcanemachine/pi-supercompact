@@ -642,12 +642,31 @@ export function buildSummaryPrompt(
     "- If direction changed, state current direction; mention old direction only if needed to prevent wrong continuation, marked obsolete.",
     "- Preserve established non-obvious constraints, prohibitions, source-of-truth decisions, and their rationale; don't infer new ones.",
     "- Group relevant resources by non-empty tiers: Needed now, Needed for confirmed upcoming work, Durable references. Give exact file paths and why each matters; no read ledgers or exhaustive lists.",
+    "- Keep reusable environment or test recipes discovered in this session (flags, paths, harness setup) when similar work may continue, even if the task that found them is closed.",
     "- Next action (last, nothing after): one immediate action, owner if known, and required input/approval—or wait for the user if nothing is authorized.",
     "- Facts only, compact bullets, third person for the user. Omit commit/blob hashes, forensic IDs, diary narration, and irrelevant closed history.",
   ].join("\n");
 }
 
-export function buildContinuationMessage(parsed: ParsedSuperSummary): string {
+const NEXT_ACTION_HEADING = /^#+[ \t]+next action\b.*$/gim;
+
+/** The final Next action section, or undefined when the summary lacks one. */
+function nextActionSection(summary: string): string | undefined {
+  const heading = [...summary.matchAll(NEXT_ACTION_HEADING)].at(-1);
+  if (!heading) return undefined;
+  const section = summary.slice(heading.index + heading[0].length).trim();
+  return section || undefined;
+}
+
+export function buildContinuationMessage(
+  parsed: ParsedSuperSummary,
+  options: {
+    /** Pi's compaction entry already holds the summary, so do not repeat it. */
+    summaryInCompaction?: boolean;
+    /** The session is saved to a file that the agent can search. */
+    hasTranscript?: boolean;
+  } = {},
+): string {
   const directive =
     parsed.action === "continue"
       ? "Continue the authorized incomplete work now using this summary (don't repeat completed work or merely acknowledge). Respect all recorded constraints; don't broaden scope or duplicate sources of truth."
@@ -698,7 +717,23 @@ export function buildContinuationMessage(parsed: ParsedSuperSummary): string {
     "",
     "Listed resources are references, not proof of current state or a reading checklist. Prior conversation was compacted, so files read earlier may no longer be in context—re-read any file whose exact contents matter.",
     "",
-    parsed.summary,
+    ...(options.hasTranscript
+      ? [
+          "## Earlier transcript",
+          "",
+          "The full pre-compaction conversation is in this session's JSONL file (`$PI_SESSION_FILE` in bash). Search it only if a needed detail is missing. Never read the whole file: single lines can exceed 100k characters, so filter entries and truncate long fields.",
+          "",
+        ]
+      : []),
+    ...(options.summaryInCompaction
+      ? [
+          "## Summary",
+          "",
+          "The compaction summary at the start of this context describes the state at compaction. It was written after the earlier messages between it and this message, so it takes precedence over those messages where they differ. Next action:",
+          "",
+          nextActionSection(parsed.summary) ?? "See the summary.",
+        ]
+      : [parsed.summary]),
   ].join("\n");
 }
 
@@ -1324,13 +1359,13 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     });
 
     if (request.compactionCompleted) {
-      finish(ctx);
+      finish(ctx, undefined);
       return;
     }
 
     try {
       ctx.compact({
-        onComplete: () => finish(ctx),
+        onComplete: (result) => finish(ctx, result.summary),
         onError: (error) => fail(ctx, error.message),
       });
     } catch (error) {
@@ -1338,7 +1373,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
   };
 
-  const finish = (ctx: ExtensionContext): void => {
+  const finish = (
+    ctx: ExtensionContext,
+    compactionSummary: string | undefined,
+  ): void => {
     if (
       !request ||
       request.phase !== "compacting" ||
@@ -1353,7 +1391,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       summary: request.summary,
       preparation: request.preparation,
     };
-    const content = buildContinuationMessage(parsed);
+    const content = buildContinuationMessage(parsed, {
+      summaryInCompaction: compactionSummary === parsed.summary,
+      hasTranscript: ctx.sessionManager.getSessionFile() !== undefined,
+    });
     request = undefined;
     clearConsumedPreparation();
     updateStatus(ctx);
@@ -2079,6 +2120,21 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
     request.currentBatchValid =
       assistantText.length > 0 && toolCalls.length === 0;
+  });
+
+  // Use the canonical summary as Pi's compaction summary. Pi's own covers only
+  // the dropped messages, so it misses recent work and can contradict this one.
+  // Without a next action the summary is probably broken: let Pi write its own.
+  pi.on("session_before_compact", (event) => {
+    if (request?.phase !== "compacting" || !request.summary) return;
+    if (!nextActionSection(request.summary)) return;
+    return {
+      compaction: {
+        summary: request.summary,
+        firstKeptEntryId: event.preparation.firstKeptEntryId,
+        tokensBefore: event.preparation.tokensBefore,
+      },
+    };
   });
 
   pi.on("session_compact", (_event, ctx) => {

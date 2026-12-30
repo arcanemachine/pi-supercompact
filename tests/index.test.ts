@@ -129,6 +129,7 @@ function createHarness(options: HarnessOptions = {}) {
     sessionManager: {
       getBranch: vi.fn(() => [...sessionEntries]),
       getEntries: vi.fn(() => [...sessionEntries]),
+      getSessionFile: vi.fn((): string | undefined => "/sessions/test.jsonl"),
     },
     ui: {
       notify: vi.fn(),
@@ -2606,6 +2607,74 @@ describe("preserved workflow regressions", () => {
     expect(message.details.summary).toBe("## State\nKeep going.");
     expect(message.content).toContain("## State\nKeep going.");
     expect(options).toEqual({ triggerTurn: true, deliverAs: "steer" });
+  });
+
+  describe("compaction summary", () => {
+    const preparation = { firstKeptEntryId: "kept", tokensBefore: 1234 };
+    const beforeCompact = (harness: ReturnType<typeof createHarness>) =>
+      harness.handlers.get("session_before_compact")?.(
+        { preparation, reason: "manual" },
+        harness.ctx,
+      );
+    const startCompacting = async (text: string) => {
+      const harness = createHarness();
+      await beginForceSummary(harness, "", "continue");
+      await recordSummaryDecision(harness, "continue", { text });
+      expect(beforeCompact(harness)).toBeUndefined();
+      harness.handlers.get("agent_settled")?.({}, harness.ctx);
+      return harness;
+    };
+    const complete = (
+      harness: ReturnType<typeof createHarness>,
+      summary: string,
+    ) => {
+      harness.ctx.compact.mock.calls[0][0].onComplete({ summary });
+      return harness.messages(CONTEXT_MESSAGE_TYPE)[0];
+    };
+    const summary = "## State\nUnique state.\n\n## Next action\n\nRun it.";
+
+    it("replaces Pi's summary and is not repeated after it", async () => {
+      const harness = await startCompacting(summary);
+      expect(beforeCompact(harness)).toEqual({
+        compaction: { summary, ...preparation },
+      });
+      const message = complete(harness, summary);
+      expect(message.content).not.toContain("Unique state.");
+      expect(message.content).toContain("Run it.");
+      expect(message.content).toContain("$PI_SESSION_FILE");
+      expect(message.details.summary).toBe(summary);
+      expect(beforeCompact(harness)).toBeUndefined();
+    });
+
+    it.each(["## State\nNo action.", "## State\nEmpty.\n\n## Next action\n"])(
+      "leaves the summary to Pi without a next action: %j",
+      async (text) => {
+        const harness = await startCompacting(text);
+        expect(beforeCompact(harness)).toBeUndefined();
+        expect(complete(harness, "Pi's summary").content).toContain(
+          text.trim(),
+        );
+      },
+    );
+
+    it("restores the full summary when another one was used", async () => {
+      const harness = await startCompacting(summary);
+      expect(complete(harness, "Other summary").content).toContain(
+        "Unique state.",
+      );
+    });
+
+    it("leaves plain compaction to Pi", () => {
+      expect(beforeCompact(createHarness())).toBeUndefined();
+    });
+
+    it("does not point to a transcript in an unsaved session", async () => {
+      const harness = await startCompacting(summary);
+      harness.ctx.sessionManager.getSessionFile.mockReturnValue(undefined);
+      expect(complete(harness, summary).content).not.toContain(
+        "$PI_SESSION_FILE",
+      );
+    });
   });
 
   it("cancels a queued decision workflow after an aborted assistant turn", async () => {

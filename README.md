@@ -6,7 +6,7 @@
 
 A [Pi](https://pi.dev) extension for deliberate, loss-resistant context compaction.
 
-It provides a focused pre-compaction checkpoint, optional automatic supercompaction, configurable confirmation for agent-driven requests, one-shot and live-session agent-driven permission, a canonical full-context handoff, Pi native compaction, invisible handoff restoration, and conservative continuation of authorized work. An explicit `run` or `force` is itself the user authorization and never opens a confirmation dialog.
+It provides a focused pre-compaction checkpoint, optional automatic supercompaction, configurable confirmation and session-level or one-shot permissions for agent-driven requests, a full-context handoff stored directly as Pi's compaction summary, and conservative continuation of authorized work. An explicit `run` or `force` is itself the user authorization and never opens a confirmation dialog.
 
 > Like this extension? See [my other Pi extensions](https://github.com/arcanemachine/pi-projects).
 
@@ -81,7 +81,7 @@ Use `/supercompact auto-enable` or `/supercompact auto-disable` to override the 
 3. Lets the agent finish already-authorized work that needs no new input, refresh relevant durable context, and verify or persist work when applicable.
 4. Requires the agent to surface blockers or questions, choose whether work should continue, and name one exact next action.
 5. Treats the run command itself as explicit user authorization, exactly like `force`: no final confirmation dialog opens, even headlessly.
-6. Starts the dedicated continuation decision, canonical summary, and native compaction directly from that authorization.
+6. Writes the canonical summary directly from that authorization, uses it as Pi's compaction summary, and follows compaction with a short continuation message.
 
 The checkpoint follows the active session's scope and rules. It does not assume that every session has a repository, files to edit, validation to run, or changes to commit.
 
@@ -128,6 +128,10 @@ Pi does not expose native compaction cancellation to extensions. Once native com
 - `/supercompact agent-driven-deny` revokes live-session permission and cancels an unused preparation, one-shot grant, or open confirmation.
 
 These commands update or arm session-local permission and never write configuration. They govern agent-driven calls only: a manual `run` or `force` is its own user authorization and never opens the confirmation dialog. A context-excluded custom session entry restores persistent live-session permission across `/reload`; it does not enter model context. One-shot permission uses only transient in-memory state and is cleared by reload. Starting a new process, creating or resuming a session, or forking discards runtime permission and reapplies configured denied or allowed permission.
+
+## What happens to the conversation
+
+Supercompact writes one summary instead of two: Pi uses it directly while still dropping older messages and keeping recent ones. If that summary looks incomplete (missing a `Next action` section), Pi writes its own summary as well. In saved sessions, the full earlier conversation remains on disk and the agent is told where to search it if a detail is missing. Plain `/compact` and Pi's automatic compaction are unchanged.
 
 ## Configuration
 
@@ -184,9 +188,9 @@ The extension never changes Pi's active tool selection to enforce permission. If
 
 ## How it works
 
-The extension does not replace or customize Pi's native compaction summary. It creates its own canonical working-memory handoff, then calls native compaction without custom instructions.
+The agent writes a working-memory summary while it still has the full conversation in context. The extension then runs Pi's compaction with that summary in place of Pi's own.
 
-Pi may automatically compact after the canonical summary turn if that turn crosses the configured threshold. A successful automatic compaction satisfies the workflow, so the extension does not compact twice.
+Pi may automatically compact after the summary turn if that turn crosses the configured threshold. That compaction satisfies the workflow, so the extension does not compact twice. Because Pi has already written its own summary, the extension adds the full supercompact summary after it.
 
 Pi also has built-in automatic compaction. To make supercompact the only automatic compactor, disable Pi's compaction in `settings.json`:
 
@@ -226,8 +230,8 @@ An explicit `--continue` or `--stop` flag does not remove the dedicated decision
 2. Records a schema-validated `continue` or `stop` decision through the internal tool, with no other tool calls allowed.
 3. Queues a separate full-context canonical-summary turn.
 4. Keeps the generated handoff as ordinary assistant Markdown; this turn accepts no tool calls.
-5. Runs Pi's native compaction automatically after valid summary prose settles.
-6. Restores the exact handoff invisibly with authorized preparation metadata.
+5. Runs Pi's compaction with that summary once valid summary prose settles.
+6. Sends a short hidden message with any authorized preparation details, the next action, and where to find the earlier transcript (in saved sessions).
 7. Continues once or waits according to the validated decision.
 
 Prepared requests already carry a validated continuation outcome from the preparation or public request call, so they skip the redundant decision turn and queue the Markdown handoff directly. For unprepared force requests, the split keeps the long handoff in ordinary Markdown while making the required tool call short and isolated. Incidental prose does not invalidate a response containing exactly one valid decision call and no other tools. Successful internal control calls are hidden from transcript presentation and terminate the decision turn without an acknowledgement round trip.
