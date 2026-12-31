@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.19.0 - 2026-12-31
+
+- An agent that compacts now has to say when to compact next (`compactNext`), or that it knows of no signal. It gets that back after the compaction, and as a reminder the next time.
+- After compacting sections, the agent is told how much smaller its context is, also while it is working.
+- An agent that has stopped is no longer told that its sections are summarized before that is so, or when they are gone.
+- Shorter prompts and tool description, without repetitions.
+
 ## 0.18.3 - 2026-12-31
 
 - Consistent status texts: a capital letter after the label, and `...` for what is in progress, such as `Supercompact: Preparing... 🗜️`.

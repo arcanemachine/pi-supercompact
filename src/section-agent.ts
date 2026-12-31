@@ -4,7 +4,9 @@ import {
   sumTokens,
   type SectionPick,
   type SectionRows,
+  type SectionSize,
 } from "./section.js";
+import { describeLastPlan, describePlan } from "./next-compaction.js";
 import { formatTokens } from "./section-picker.js";
 
 const MAX_LISTED_TEXT = 80;
@@ -13,8 +15,34 @@ const SPLIT_TOKENS = 20_000;
 /** The latest work is not finished, so an agent by itself cannot pick it. */
 const KEPT_TOKENS = 20_000;
 
-export const GO_ON_MESSAGE =
-  "The sections you picked are summarized. Go on with authorized, unfinished work. If there is none, the user now sees the compaction last: repeat in a few lines what you need from them, or how things stand.";
+const GO_ON =
+  "Go on with authorized, unfinished work. If there is none, the user now sees the compaction last: repeat in a few lines what you need from them, or how things stand.";
+
+/** What the agent is told about the sections that it picked. */
+export function buildAppliedMessage(options: {
+  /** Size of the whole context, in tokens. */
+  size?: SectionSize;
+  compactNext?: string;
+  /** It has stopped, so it gets a turn for this. */
+  hasStopped: boolean;
+  /** The summaries can only replace the sections after a step. */
+  isPending?: boolean;
+}): string {
+  const { size, compactNext, hasStopped, isPending } = options;
+  const sizes =
+    size &&
+    `from about ${formatTokens(size.before)} to ${formatTokens(size.after)} tokens.`;
+  const result = isPending
+    ? "The summaries of the sections you picked are ready, and replace them after this step."
+    : "The sections you picked are summarized.";
+  return [
+    sizes
+      ? `${result} Context ${isPending ? "then goes" : "went"} ${sizes}`
+      : result,
+    ...(compactNext ? [describePlan(compactNext)] : []),
+    ...(hasStopped ? [GO_ON] : []),
+  ].join("\n\n");
+}
 
 /** The rows that the agent can pick from. It knows them by their position, from 1. */
 export function listRows({ rows }: SectionRows): number[] {
@@ -42,7 +70,7 @@ export function leaveOutLatestRows(source: SectionRows): SectionRows {
 const PICK_RULES = [
   "- Pick what is finished, bulky and unlikely to be needed in detail, not open work, the user's standing rules, or what comes next. A part under ~5k tokens is not worth it.",
   "- Everything after the earliest part is read again once. So a late part costs less than an early one, and several parts belong in one call.",
-  "- Call `supercompact_section` with `sections`, and tell the user in one line what and why. Name the topic, not the number: only you see this list.",
+  "- Call `supercompact_section` with `sections` and `compactNext`, and tell the user in one line what and why. Name the topic, not the number: only you see this list.",
 ];
 
 const LIST_WAS_USED = "(This list was used.)";
@@ -63,12 +91,17 @@ export function isUsedRequest(content: unknown): boolean {
   return typeof content === "string" && content.endsWith(LIST_WAS_USED);
 }
 
-export function buildPickRequest(source: SectionRows, hint: string): string {
+export function buildPickRequest(
+  source: SectionRows,
+  hint: string,
+  lastPlan?: string,
+): string {
   return [
     "The user ran `/supercompact section --agent`. Pick finished parts of this conversation to compact: forks of you replace each with a checked summary, and the rest stays word for word.",
     ...(hint ? ["", `Hint from the user: ${hint}`] : []),
     "",
     ...PICK_RULES,
+    ...describeLastPlan(lastPlan),
     "- Unclear choice: ask the user first. Nothing worth compacting, or the user drops it: say so, and don't call it.",
     "",
     ...describeList(source),
@@ -76,11 +109,12 @@ export function buildPickRequest(source: SectionRows, hint: string): string {
 }
 
 /** For an agent that asked for the list itself. */
-export function buildList(source: SectionRows): string {
+export function buildList(source: SectionRows, lastPlan?: string): string {
   return [
     "Forks of you replace each part you pick with a checked summary. The rest stays word for word.",
     "",
     ...PICK_RULES,
+    ...describeLastPlan(lastPlan),
     "",
     ...describeList(source),
   ].join("\n");

@@ -196,7 +196,13 @@ function createHarness(
     callAgentTool: (params: Record<string, unknown>) =>
       tools
         .get("supercompact")
-        .execute("call", params, undefined, undefined, ctx),
+        .execute(
+          "call",
+          { compactNext: "After the release.", ...params },
+          undefined,
+          undefined,
+          ctx,
+        ),
     readWidget: (key = "pi-supercompact:check"): string | undefined =>
       widgets.get(key)?.render(200).join("\n").trim(),
     isHidden: (text: string) =>
@@ -239,6 +245,42 @@ describe("check of a full summary", () => {
   afterEach(() => {
     disposeWidgets();
     vi.restoreAllMocks();
+  });
+
+  it("carries the agent's last plan over when the user forces it", async () => {
+    const harness = createHarness();
+    await harness.force();
+    harness.compact();
+    expect(harness.readSentContext()).not.toContain("## Next compaction");
+
+    const say = (compactNext: string, isError: boolean) => {
+      harness.session.appendMessage({
+        ...assistant(""),
+        content: [
+          {
+            type: "toolCall",
+            id: compactNext,
+            name: "supercompact_section",
+            arguments: { compactNext },
+          },
+        ],
+      });
+      harness.session.appendMessage({
+        role: "toolResult",
+        toolCallId: compactNext,
+        toolName: "supercompact_section",
+        content: [],
+        isError,
+        timestamp: 0,
+      });
+    };
+    say("Between features.", false);
+    say("From a refused call.", true);
+    await harness.force();
+    harness.compact();
+    expect(harness.readSentContext()).toContain(
+      "Your plan for the next compaction: Between features.",
+    );
   });
 
   it("uses the summary as it is when the checker agrees", async () => {

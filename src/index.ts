@@ -49,16 +49,23 @@ import {
   type UndoMarker,
 } from "./section.js";
 import {
+  buildAppliedMessage,
   buildList,
   buildPickRequest,
   buildUsedRequest,
-  GO_ON_MESSAGE,
   isUsedRequest,
   leaveOutLatestRows,
   listRows,
   readPicks,
   USED_LIST,
 } from "./section-agent.js";
+import {
+  COMPACT_NEXT_DESCRIPTION,
+  COMPACT_NEXT_IS_MISSING,
+  describeLastPlan,
+  describePlan,
+  findLastPlan,
+} from "./next-compaction.js";
 import { buildUndoChange } from "./section-undo.js";
 import {
   buildSectionConfirmation,
@@ -185,6 +192,7 @@ export interface ConfirmedPreparationContext {
     | "automatic-no-confirm";
   expectedContinuation: ContinuationAction;
   nextAction: string;
+  compactNext?: string;
   runExtraContext?: string;
   agentExtraContext?: string;
 }
@@ -321,6 +329,10 @@ const AgentToolParameters = Type.Object(
       minLength: 1,
       description: "Exact next action after compaction, or waiting state",
     }),
+    compactNext: Type.String({
+      minLength: 1,
+      description: COMPACT_NEXT_DESCRIPTION,
+    }),
     extraContext: Type.Optional(
       Type.String({
         description: "Optional summary focus",
@@ -351,6 +363,11 @@ const SectionToolParameters = Type.Object(
         ),
         { minItems: 1, description: "Leave out to get the list" },
       ),
+    ),
+    compactNext: Type.Optional(
+      Type.String({
+        description: `Required with sections. ${COMPACT_NEXT_DESCRIPTION}`,
+      }),
     ),
   },
   { additionalProperties: false },
@@ -701,6 +718,8 @@ interface SectionJob {
   agentPick?: { listCallId?: string };
   /** The agent is told to go on if it has stopped by then. */
   agentGoesOn: boolean;
+  /** The agent's own plan, which it gets back. */
+  compactNext?: string;
   controller: AbortController;
 }
 
@@ -714,6 +733,7 @@ export function buildPreparationPrompt(
   extraContext: string,
   automatic = false,
   continuationOverride?: ContinuationAction,
+  lastPlan?: string,
 ): string {
   const emphasis = extraContext.trim()
     ? [
@@ -746,8 +766,9 @@ export function buildPreparationPrompt(
           "- This may have interrupted you: choose continue if authorized work is clearly unfinished. Never invent work.",
         ]
       : []),
+    ...describeLastPlan(lastPlan),
     "",
-    `Then call ${AGENT_TOOL_NAME} with continuation, nextAction, and optional extraContext. No confirmation is needed.`,
+    `Then call ${AGENT_TOOL_NAME} with continuation, nextAction, compactNext, and optional extraContext. No confirmation is needed.`,
   ].join("\n");
 }
 
@@ -769,13 +790,15 @@ export function buildDecisionPrompt(
           ? "The stop is fixed: record stop."
           : "Still record stop if the work is done, blocked, uncertain or needs the user.",
       ].join("\n")
-    : "Choose continue only for clearly unfinished, authorized work that needs no user input; else stop.";
+    : continuationOverride
+      ? undefined
+      : "Choose continue only for clearly unfinished, authorized work that needs no user input; else stop.";
 
   return [
     automaticForce
       ? "Automatic supercompact: record continuation decision before the handoff."
       : "Record the continuation decision before the handoff.",
-    preparationGuidance,
+    ...(preparationGuidance ? [preparationGuidance] : []),
     ...(continuationOverride
       ? [
           `User set --${continuationOverride}; continuation is fixed—call ${DECISION_TOOL_NAME} with continuation="${continuationOverride}".`,
@@ -864,6 +887,7 @@ export function buildContinuationMessage(
     summaryInCompaction?: boolean;
     /** The session is saved to a file that the agent can search. */
     hasTranscript?: boolean;
+    compactNext?: string;
   } = {},
 ): string {
   const directive =
@@ -876,15 +900,6 @@ export function buildContinuationMessage(
           ? "## Authorized preparation outcome"
           : "## Confirmed preparation outcome",
         "",
-        parsed.preparation.authorization
-          ? `- Authorization: ${noConfirmAuthorizationLabel(parsed.preparation.authorization)}`
-          : `- User-confirmed expectation: ${parsed.preparation.expectedContinuation}`,
-        ...(parsed.preparation.authorization
-          ? [
-              `- Authorized expectation: ${parsed.preparation.expectedContinuation}`,
-            ]
-          : []),
-        `- Validated continuation: ${parsed.action}`,
         `- Proposed next action: ${parsed.preparation.nextAction}`,
         ...(parsed.preparation.runExtraContext
           ? [`- Preparation context: ${parsed.preparation.runExtraContext}`]
@@ -912,6 +927,9 @@ export function buildContinuationMessage(
     directive,
     "",
     ...preparation,
+    ...(options.compactNext
+      ? ["## Next compaction", "", describePlan(options.compactNext), ""]
+      : []),
     "## File-reference guidance",
     "",
     "Listed resources are references, not proof of the current state or a reading list. Since files read earlier may no longer be in context, re-read any file whose exact contents matter.",
@@ -1776,6 +1794,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const content = buildContinuationMessage(parsed, {
       summaryInCompaction: compactionSummary === parsed.summary,
       hasTranscript: ctx.sessionManager.getSessionFile() !== undefined,
+      compactNext: request.preparation?.compactNext ?? readLastPlan(ctx),
     });
     request = undefined;
     clearConsumedPreparation();
@@ -1872,6 +1891,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return { permission };
   };
 
+  const readLastPlan = (ctx: ExtensionContext): string | undefined =>
+    findLastPlan(ctx.sessionManager.getBranch(), [
+      AGENT_TOOL_NAME,
+      SECTION_TOOL_NAME,
+    ]);
+
   /** Why the agent cannot compact sections now, if so. */
   const findAgentObstacle = (ctx: ExtensionContext): string | undefined => {
     if (sectionJob?.state === "picking") return undefined;
@@ -1895,7 +1920,13 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       "Compact finished parts of this conversation, and keep the rest word for word. Call it without arguments for the list to pick from. Needs the user's permission, or /supercompact section --agent.",
     parameters: SectionToolParameters,
     executionMode: "sequential",
-    async execute(toolCallId, { sections }, _signal, _onUpdate, ctx) {
+    async execute(
+      toolCallId,
+      { sections, compactNext },
+      _signal,
+      _onUpdate,
+      ctx,
+    ) {
       const obstacle = findAgentObstacle(ctx);
       if (obstacle) throw new Error(obstacle);
       const reply = (text: string) => ({
@@ -1913,13 +1944,14 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
           throw new Error("There is nothing to compact yet.");
         }
         sectionList = { source, callId: toolCallId };
-        return reply(buildList(source));
+        return reply(buildList(source, readLastPlan(ctx)));
       }
       if (!sectionList) {
         throw new Error(
           "There is no current list. Call this without arguments first.",
         );
       }
+      if (!compactNext?.trim()) throw new Error(COMPACT_NEXT_IS_MISSING);
 
       const { source, callId } = sectionList;
       const picks = readPicks(source, sections);
@@ -1935,6 +1967,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         ),
         agentPick: { listCallId: callId },
         agentGoesOn: true,
+        compactNext: compactNext.trim(),
         controller: new AbortController(),
       };
       sectionList = undefined;
@@ -1954,7 +1987,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     name: AGENT_TOOL_NAME,
     label: "Supercompact",
     description:
-      "Request supercompaction after preparation (refresh durable context, wrap up authorized work, surface blockers, pick continue/stop and one next action). Availability is not authorization; don't retry denied, declined, revoked, busy, unavailable, or confirmation-required headless requests.",
+      "Request supercompaction after preparation (refresh durable context, wrap up authorized work, surface blockers, pick continue/stop and one next action). Availability is not authorization.",
     parameters: AgentToolParameters,
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -1991,6 +2024,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
           "Supply one concrete next action, or explicitly state that the agent will wait for the user.",
         );
       }
+      const compactNext = params.compactNext?.trim();
+      if (!compactNext) throw new Error(COMPACT_NEXT_IS_MISSING);
       const grantId = authorization.grantId;
       const oneShotGrantId = authorization.oneShotGrantId;
       const grantContinuationOverride =
@@ -2009,6 +2044,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
           : {}),
         expectedContinuation: params.continuation,
         nextAction,
+        compactNext,
         ...(grantId && preparationGrant?.extraContext
           ? { runExtraContext: preparationGrant.extraContext }
           : {}),
@@ -2890,6 +2926,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
             extraContext,
             automatic,
             continuationOverride,
+            readLastPlan(ctx),
           ),
           display: false,
           details: { version: 1, preparationId: id },
@@ -3433,7 +3470,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       .join(" to ");
 
   /** What the job changes. Leaves out parts that are not there anymore. */
-  const buildJobChanges = (job: SectionJob): SectionChanges => {
+  const buildJobChanges = (job: SectionJob) => {
     const { ctx, source, parts, agentPick } = job;
     const current = new Set(
       readSectionRows(ctx).rows.flatMap((row) => row.replaceableEntryIds),
@@ -3490,6 +3527,37 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
   };
 
+  /**
+   * Hidden. It stays in the agent's context, so that the prompt cache holds.
+   * Create it before the changes count: the size is known until then.
+   */
+  const createAppliedMessage = (
+    { ctx, compactNext }: SectionJob,
+    { changes }: ReturnType<typeof buildJobChanges>,
+    hasStopped: boolean,
+    isPending = false,
+  ) => {
+    const before = ctx.getContextUsage()?.tokens;
+    const saved = changes.reduce(
+      (sum, { marker }) => sum + marker.before - marker.after,
+      0,
+    );
+    const size =
+      before == null || saved <= 0 || saved >= before
+        ? undefined
+        : { before, after: before - saved };
+    return {
+      customType: SECTION_GO_ON_TYPE,
+      content: buildAppliedMessage({
+        size,
+        compactNext,
+        hasStopped,
+        isPending,
+      }),
+      display: false,
+    };
+  };
+
   /** Make a change count in an idle session. Returns what went wrong, if anything. */
   const navigateToChange = async (
     ctx: ExtensionCommandContext,
@@ -3527,10 +3595,11 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     notifyApplied(job.ctx, all.changes.length);
     if (all.changes.length === 0) return undefined;
     const entries = [...event.entries, ...toDrafts(all)];
-    if (!isLastStep || !job.agentGoesOn) return { entries };
+    if (!job.agentGoesOn) return { entries };
+    const message = createAppliedMessage(job, all, isLastStep);
     return {
-      entries: [...entries, { type: "custom_message" as const, ...GO_ON }],
-      continue: true,
+      entries: [...entries, { type: "custom_message" as const, ...message }],
+      ...(isLastStep ? { continue: true } : {}),
     };
   };
 
@@ -3545,22 +3614,24 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       wait();
       return;
     }
-    if (!commandCtx) {
-      wait();
-      if (job.agentGoesOn) {
-        job.agentGoesOn = false;
-        pi.sendMessage(GO_ON, { triggerTurn: true });
-      }
-      return;
-    }
-
     const all = buildJobChanges(job);
     if (all.changes.length === 0) {
       dropSectionJob(ctx);
       notifyApplied(ctx, 0);
       return;
     }
+    if (!commandCtx) {
+      wait();
+      if (job.agentGoesOn) {
+        job.agentGoesOn = false;
+        pi.sendMessage(createAppliedMessage(job, all, true, true), {
+          triggerTurn: true,
+        });
+      }
+      return;
+    }
 
+    const message = createAppliedMessage(job, all, true);
     job.state = "applying";
     const problem = await navigateToChange(commandCtx, () => all);
     if (sectionJob !== job) return;
@@ -3568,7 +3639,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       dropSectionJob(ctx);
       // Takes the place of Pi's "Navigated to selected point".
       notifyApplied(ctx, all.changes.length);
-      if (job.agentGoesOn) pi.sendMessage(GO_ON, { triggerTurn: true });
+      if (job.agentGoesOn) pi.sendMessage(message, { triggerTurn: true });
     } else if (!ctx.isIdle()) {
       // A turn started at the same moment.
       wait();
@@ -3745,13 +3816,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     void summarizeInBackground(job);
   };
 
-  /** Hidden. It stays in the agent's context, so that the prompt cache holds. */
-  const GO_ON = {
-    customType: SECTION_GO_ON_TYPE,
-    content: GO_ON_MESSAGE,
-    display: false,
-  };
-
   /** The agent answers with its tool, now or after it has asked the user. */
   const letAgentPickSection = (
     hint: string,
@@ -3777,7 +3841,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       pi.sendMessage(
         {
           customType: SECTION_REQUEST_TYPE,
-          content: buildPickRequest(source, hint),
+          content: buildPickRequest(source, hint, readLastPlan(ctx)),
           display: false,
           details: { requestId: sectionMessageId },
         },

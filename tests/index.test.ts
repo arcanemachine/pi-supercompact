@@ -297,12 +297,14 @@ function publicParams(
   overrides: Partial<{
     continuation: "continue" | "stop";
     nextAction: string;
+    compactNext: string;
     extraContext: string;
   }> = {},
 ) {
   return {
     continuation: "continue" as const,
     nextAction: "Continue the authorized implementation.",
+    compactNext: "After the release.",
     ...overrides,
   };
 }
@@ -1420,9 +1422,6 @@ describe("session-only no-confirm permission", () => {
     expect(restored.details.preparation.authorization).toBe(
       "session-no-confirm",
     );
-    expect(restored.content).toContain(
-      "Authorization: live-session no-confirm permission",
-    );
     await expect(confirmPreparation(harness)).rejects.toThrow(
       "explicitly denied",
     );
@@ -1693,9 +1692,6 @@ describe("one-shot no-confirm permission", () => {
     const restored = harness.messages(CONTEXT_MESSAGE_TYPE)[0];
     expect(restored.details.preparation.authorization).toBe(
       "one-shot-no-confirm",
-    );
-    expect(restored.content).toContain(
-      "Authorization: one-shot no-confirm permission",
     );
     expect(harness.activeTools()).toEqual(initialTools);
     expect(harness.pi.setActiveTools).not.toHaveBeenCalled();
@@ -3166,8 +3162,7 @@ describe("summary helper contracts", () => {
         nextAction: "Implement the next stage.",
       },
     });
-    expect(restored).toContain("User-confirmed expectation: continue");
-    expect(restored).toContain("Validated continuation: stop");
+    expect(restored).toContain("Do not auto-continue");
     expect(restored).toContain("downgraded to stop");
   });
 
@@ -3215,12 +3210,32 @@ describe("summary helper contracts", () => {
       authorization: "prepared-no-confirm",
       expectedContinuation: "continue",
       nextAction,
+      compactNext: "After the release.",
       runExtraContext,
       agentExtraContext,
     });
     expect(restoredMessage.content).toContain(nextAction);
     expect(restoredMessage.content).toContain(runExtraContext);
     expect(restoredMessage.content).toContain(agentExtraContext);
+    expect(restoredMessage.content).toContain(
+      "Your plan for the next compaction: After the release.",
+    );
+  });
+
+  it("refuses a full compaction without a plan for the next one", async () => {
+    const harness = createHarness();
+    await beginPreparation(harness);
+    await expect(
+      confirmPreparation(harness, { compactNext: " " }),
+    ).rejects.toThrow("compactNext");
+    await expect(confirmPreparation(harness)).resolves.toBeDefined();
+  });
+
+  it("reminds the agent of its last plan only if there is one", () => {
+    expect(
+      buildPreparationPrompt("", false, undefined, "After the release."),
+    ).toContain('you planned to compact next: "After the release."');
+    expect(buildPreparationPrompt("")).not.toContain("Last time");
   });
 
   it("keeps permanent prompts and tool descriptions evergreen", () => {

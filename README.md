@@ -157,6 +157,8 @@ It cannot pick about the latest 20k tokens. You see a row for each part, and `/s
 
 When the permission changes, a hidden line tells the agent with the next message. With a permission from the settings or a flag, it comes with the first one.
 
+With each compaction, the agent also says when to compact next (`compactNext`), or that it knows of no signal. It gets its own words back afterwards, and is reminded of them when it compacts again. So the plan does not depend on what a summary keeps. If you use `/supercompact force`, the last plan is carried over. After compacting sections, it is also told how much smaller its context is.
+
 ### Bring back a section
 
 ```text

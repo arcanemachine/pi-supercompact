@@ -64,6 +64,8 @@ function assistant(text: string) {
 let disposeWidget = () => {};
 
 /** A session with three requests, and the extension with a user at the keyboard. */
+const PLAN = "After the release.";
+
 function createHarness(
   options: {
     /** For the picker. By default, the second request is picked. */
@@ -152,8 +154,18 @@ function createHarness(
   const replies = [...(options.replies ?? [WRITTEN, AGREED])];
   const keys = [...(options.keys ?? [HOME, DOWN, ENTER, ENTER])];
   const requests: any[] = [];
-  const callSectionTool = (sections?: any[], callId = "call") =>
-    sectionTool.execute(callId, { sections }, undefined, undefined, ctx);
+  const callSectionTool = (
+    sections?: any[],
+    callId = "call",
+    compactNext: string | undefined = PLAN,
+  ) =>
+    sectionTool.execute(
+      callId,
+      sections ? { sections, compactNext } : {},
+      undefined,
+      undefined,
+      ctx,
+    );
   const choices = [...(options.choices ?? ["Yes"])];
   const ctx: any = {
     mode: options.mode ?? "tui",
@@ -1325,7 +1337,7 @@ describe("section command", () => {
   });
 
   describe("during a run", () => {
-    const GO_ON = "The sections you picked are summarized";
+    const GO_ON = "Go on with authorized, unfinished work";
 
     /** The agent picks the second request and goes on working. */
     async function pickDuringRun(
@@ -1392,7 +1404,9 @@ describe("section command", () => {
     ])(
       "does not apply after %s, but tells the agent to go on",
       async (_name, event) => {
-        const { harness, agent } = await pickDuringRun();
+        const { harness, agent } = await pickDuringRun({
+          contextTokens: 100_000,
+        });
         await harness.endTurn();
 
         expect(await harness.endTurn(event)).toBeUndefined();
@@ -1402,6 +1416,9 @@ describe("section command", () => {
 
         expect(harness.readContext()).toContain("the secret is 80417");
         expect(harness.sendMessage).toHaveBeenCalledTimes(2);
+        expect(harness.sendMessage.mock.calls[1][0].content).toMatch(
+          /are summarized\. Context went from about 100k to [\d.]+k tokens\.\n\nYour plan for the next compaction: After the release\./,
+        );
         expect(harness.sendMessage.mock.calls[1]).toEqual([
           expect.objectContaining({
             display: false,
@@ -1477,7 +1494,7 @@ describe("section command", () => {
   });
 
   describe("started by the agent", () => {
-    const GO_ON = "The sections you picked are summarized";
+    const GO_ON = "Go on with authorized, unfinished work";
     const ALLOWED = {
       "pi-supercompact": {
         agentRequestsAllowed: true,
@@ -1509,7 +1526,9 @@ describe("section command", () => {
           type: "toolCall" as const,
           id,
           name: "supercompact_section",
-          arguments: {},
+          arguments: (sections ? { compactNext: PLAN } : {}) as {
+            compactNext: string;
+          },
         };
         session.appendMessage({
           ...assistant(""),
@@ -1650,6 +1669,100 @@ describe("section command", () => {
       await other.harness.endTurn();
       await other.harness.endTurn();
       expect(other.harness.readContext()).toContain("the secret is 80417");
+    });
+
+    it("tells a working agent what it achieved, and its own plan", async () => {
+      const { harness, call } = await startRun({ contextTokens: 100_000 });
+      expect(await call()).not.toContain("Last time");
+      await call([{ from: 2, to: 2 }]);
+      await harness.endTurn();
+      const result = await harness.endTurn();
+
+      expect(result.continue).toBeUndefined();
+      const message = result.entries.at(-1);
+      expect(message).toMatchObject({ type: "custom_message", display: false });
+      expect(message.content).toMatch(
+        /^The sections you picked are summarized\. Context went from about 100k to [\d.]+k tokens\.\n\nYour plan for the next compaction: After the release\.$/,
+      );
+      const [, after] = /to ([\d.]+)k tokens/.exec(message.content) ?? [];
+      expect(Number(after)).toBeLessThan(100);
+      expect(harness.readSentContext()).toContain(PLAN);
+      expect(harness.sendMessage).not.toHaveBeenCalled();
+      expect(await call()).toContain(
+        'Last time, you planned to compact next: "After the release."',
+      );
+    });
+
+    it("says so when the summaries only count after the next step", async () => {
+      const { harness, agent, call } = await startRun({
+        contextTokens: 100_000,
+        onRequest: () => {
+          agent.idle = true;
+        },
+      });
+      await call();
+      await call([{ from: 2, to: 2 }]);
+      await harness.endTurn();
+      const { content } = harness.sendMessage.mock.calls[0][0];
+      expect(content).toMatch(
+        /are ready, and replace them after this step\. Context then goes from about 100k to [\d.]+k tokens\./,
+      );
+      expect(content).toContain(PLAN);
+      expect(content).toContain(GO_ON);
+    });
+
+    it("sends a stopped agent nothing when the section is gone", async () => {
+      const { harness, agent, call } = await startRun({
+        onRequest: () => {
+          agent.idle = true;
+          const [, , , answer] = harness.session.getEntries();
+          harness.session.appendContextEdit(answer.id, null);
+        },
+      });
+      await call();
+      await call([{ from: 2, to: 2 }]);
+      await harness.endTurn();
+      expect(harness.sendMessage).not.toHaveBeenCalled();
+      expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
+        expect.stringContaining("has changed or is gone"),
+        "warning",
+      );
+    });
+
+    it.each(["section --agent", "run"])(
+      "reminds the agent of its last plan after /supercompact %s",
+      async (command) => {
+        const { harness, agent, call } = await startRun();
+        await call();
+        await call([{ from: 2, to: 2 }]);
+        await harness.run("abort");
+        agent.idle = true;
+        await harness.run(command);
+        expect(harness.sendMessage.mock.calls.at(-1)![0].content).toContain(
+          'Last time, you planned to compact next: "After the release."',
+        );
+      },
+    );
+
+    it("needs a plan with the parts, and keeps the list without one", async () => {
+      const { harness, call } = await startRun();
+      await call();
+      const sections = [{ from: 2, to: 2 }];
+      await expect(
+        harness.callSectionTool(sections, "call", " "),
+      ).rejects.toThrow("compactNext");
+      expect(await call(sections)).toContain("Compacting");
+    });
+
+    it("leaves out the size when it is unknown", async () => {
+      const { harness, call } = await startRun();
+      await call();
+      await call([{ from: 2, to: 2 }]);
+      await harness.endTurn();
+      const result = await harness.endTurn();
+      expect(result.entries.at(-1).content).toBe(
+        "The sections you picked are summarized.\n\nYour plan for the next compaction: After the release.",
+      );
     });
 
     it("goes on in the same run when the last step applies it", async () => {
