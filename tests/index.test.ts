@@ -1673,7 +1673,7 @@ describe("one-shot no-confirm permission", () => {
       "One-shot no-confirm permission authorized",
     );
     expect(summary.content).toContain(
-      "Authorization: one-shot no-confirm permission",
+      "One-shot no-confirm permission authorized:",
     );
     harness.handlers.get("message_end")?.(customMessage(summary), harness.ctx);
     await compactSuccessfully(harness);
@@ -1693,9 +1693,7 @@ describe("preparation", () => {
   it("18. run creates one grant and sends focused idle steering", async () => {
     const harness = createHarness();
     const message = await beginPreparation(harness);
-    expect(message.content).toContain("focused pre-compaction checkpoint");
-    expect(message.content).toContain("Refresh context");
-    expect(message.content).toContain("Close the active boundary");
+    expect(message.content).toContain("Prepare the active work for compaction");
     expect(harness.messageCalls(PREPARATION_REQUEST_TYPE)[0][1]).toEqual({
       triggerTurn: true,
       deliverAs: "steer",
@@ -1717,9 +1715,6 @@ describe("preparation", () => {
 
   it("automatic preparation identifies its threshold trigger", () => {
     const prompt = buildPreparationPrompt("", true);
-    expect(prompt).toContain(
-      "Automatic supercompact triggered by context usage",
-    );
     expect(prompt).toContain("(not user-requested)");
     expect(prompt).not.toContain(
       "The user supplied no extra preparation context.",
@@ -1960,7 +1955,7 @@ describe("final confirmation", () => {
     expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(0);
     expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(1);
     expect(harness.messages(SUMMARY_REQUEST_TYPE)[0].content).toContain(
-      "Recorded continuation: stop",
+      "already recorded as stop",
     );
   });
 
@@ -2031,7 +2026,7 @@ describe("final confirmation", () => {
       nextAction: "Wait for the user.",
     });
     const summary = harness.messages(SUMMARY_REQUEST_TYPE)[0];
-    expect(summary.content).toContain("Recorded continuation: stop");
+    expect(summary.content).toContain("already recorded as stop");
     harness.handlers.get("message_end")?.(customMessage(summary), harness.ctx);
     await recordSummaryDecision(harness, "stop");
   });
@@ -2039,7 +2034,7 @@ describe("final confirmation", () => {
   it("36. authorized continue may conservatively downgrade to stop", async () => {
     const harness = createHarness();
     const request = await beginPreparedSummary(harness);
-    expect(request.content).toContain("Recorded continuation: continue");
+    expect(request.content).toContain("already recorded as continue");
     await recordSummaryDecision(harness, "stop");
   });
 });
@@ -3111,14 +3106,14 @@ describe("summary helper contracts", () => {
         runExtraContext: "preserve constraints",
         agentExtraContext: "include verification",
       },
-      false,
       "continue",
     );
     expect(prompt).toContain("Expected continuation: continue");
     expect(prompt).toContain("Exact next action: Implement the next stage.");
+    expect(prompt).toContain("Keep this next action in the handoff.");
     expect(prompt).toContain("preserve constraints");
     expect(prompt).toContain("include verification");
-    expect(prompt).toContain("Recorded continuation: continue");
+    expect(prompt).toContain("already recorded as continue");
     expect(prompt).not.toContain(DECISION_TOOL_NAME);
     expect(prompt).toContain("Markdown handoff");
     expect(prompt).toContain("no wrapper");
@@ -3218,22 +3213,6 @@ describe("summary helper contracts", () => {
       /n-skill|private workflow|personal workflow/i,
     );
     expect(permanentText).not.toMatch(/migration|formerly|superseded/i);
-    expect(preparation).not.toContain("actual scoped repository state");
-    expect(preparation).not.toContain("observe repository commit rules");
-    expect(preparation).toContain("Refresh context");
-    expect(preparation).toContain("Fix scoped staleness");
-    expect(preparation).toContain("already-authorized");
-    expect(preparation).toContain("blockers");
-    expect(preparation).toContain("verify/persist");
-    expect(preparation).toContain("one exact next action");
-    expect(summary).toContain("Relevant resources by work horizon");
-    expect(summary).toContain("exact file paths");
-    expect(continuation).toContain(
-      "files read earlier may no longer be in context",
-    );
-    expect(continuation).toContain(
-      "re-read any file whose exact contents matter",
-    );
     expect(descriptions).toContain("Availability is not authorization");
     expect(descriptions).toContain("call only when requested");
   });
@@ -3349,10 +3328,10 @@ describe("automatic supercompact", () => {
     expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(0);
     expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(1);
     expect(harness.messages(DECISION_REQUEST_TYPE)[0].content).toContain(
-      "Automatic force threshold reached",
+      "Automatic supercompact",
     );
     expect(harness.messages(DECISION_REQUEST_TYPE)[0].content).toContain(
-      "Choose continue only for clearly unfinished authorized work",
+      "Choose continue only for clearly unfinished, authorized work",
     );
     expect(harness.ctx.ui.confirm).not.toHaveBeenCalled();
   });

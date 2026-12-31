@@ -31,7 +31,7 @@ export function buildPickRequest(source: SectionRows, hint: string): string {
     "The user ran `/supercompact section --agent`. Pick one part of this conversation to compact: forks of you replace it with a checked summary, and the rest stays word for word.",
     ...(hint ? ["", `Hint from the user: ${hint}`] : []),
     "",
-    "- Pick something finished, bulky and unlikely to be needed in detail, not open work, the user's standing rules, or what comes next.",
+    "- Pick something finished, bulky and unlikely to be needed in detail, not open work, the user's standing rules, or what comes next. A late part costs less than an early one: everything after it is read again once.",
     "- Clear choice: call `supercompact_section`, and tell the user in one line what and why. Unclear: ask the user first. Name the topic, not the number: only you see this list.",
     "- Nothing worth compacting, or the user drops it: say so, and don't call it.",
     "",

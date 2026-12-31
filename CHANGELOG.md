@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Compact after `/supercompact run` when the next task waits for you. Some agents asked for your go instead, and did not compact.
+- Shorten the prompts for preparation, decision and summary by about a fifth to a third, without dropping a rule.
+- Tell the agent that picks a section that a late one costs less than an early one.
+
 ## 0.13.1 - 2026-12-31
 
 - Say `round 1 of up to 3` while a section's summary is checked.

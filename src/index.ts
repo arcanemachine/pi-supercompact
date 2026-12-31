@@ -613,9 +613,9 @@ export function buildPreparationPrompt(
 
   return [
     automatic
-      ? `Automatic supercompact triggered by context usage (not user-requested). Run a focused pre-compaction checkpoint—do not compact immediately, write a handoff, or stop in prose. When no user input is needed, finish by calling ${AGENT_TOOL_NAME}; if user input is required, ask and wait.`
-      : "Run a focused pre-compaction checkpoint for the active work. Do not compact immediately.",
-    "Verify against current conversation, durable sources, and actual state—not memory. Don't broaden scope or do a ceremonial audit.",
+      ? "The context is nearly full, so supercompaction started by itself (not user-requested). Prepare the active work for it; don't compact or write a handoff yet."
+      : "Prepare the active work for compaction; don't compact or write a handoff yet.",
+    "Check against the conversation, the files and the actual state, not memory. Don't broaden the scope.",
     ...(emphasis ? ["", emphasis] : []),
     ...(continuationOverride
       ? [
@@ -624,23 +624,17 @@ export function buildPreparationPrompt(
         ]
       : []),
     "",
-    "Refresh context:",
-    "- Re-read applicable plans, instructions, docs, and referenced durable sources; compare against actual scoped state and verification.",
-    "- Fix scoped staleness introduced by active work; keep durable docs evergreen.",
-    "",
-    "Close the active boundary:",
-    "- Check objective, authorization boundaries, non-obvious constraints, incomplete requested work, validation/persistence, blockers, and pending decisions.",
-    "- Finish only already-authorized, safe work needing no user input; verify/persist as required. Surface blockers; if user input is needed, ask and wait without calling supercompact.",
-    "- Separate real remaining work from optional/speculative follow-ups.",
-    "- Pick continue or stop, and one exact next action that is authorized and needs no user input.",
+    "- Reread the plans, instructions and docs that apply, and fix what this work made stale.",
+    "- Finish only authorized, safe work that needs no user input, then verify and save it.",
+    `- Find the constraints, unfinished work, blockers and open decisions. If this preparation itself needs the user, ask and wait without calling ${AGENT_TOOL_NAME}.`,
+    "- Choose continue, with one exact next action that is authorized and needs no user input; or stop, if the work is done, blocked, uncertain or waits for the user.",
     ...(automatic
       ? [
-          "- Auto-trigger may have interrupted active work: choose continue if authorized work is clearly unfinished and needs no input; choose stop only if done, blocked, awaiting input, or unsafe or uncertain. Never invent optional work.",
+          "- This may have interrupted you: choose continue if authorized work is clearly unfinished. Never invent work.",
         ]
       : []),
-    "- Re-read changed material if applicable.",
     "",
-    `Once ready, call ${AGENT_TOOL_NAME} with continuation, nextAction, and optional extraContext. No confirmation is needed. Only call ${AGENT_TOOL_NAME} after these checks complete.`,
+    `Then call ${AGENT_TOOL_NAME} with continuation, nextAction, and optional extraContext. No confirmation is needed.`,
   ].join("\n");
 }
 
@@ -659,18 +653,15 @@ export function buildDecisionPrompt(
         `Exact next action: ${preparation.nextAction}`,
         `</authorized-preparation>`,
         preparation.expectedContinuation === "stop"
-          ? "Authorized stop is a hard constraint: decision must be stop."
-          : "Authorized continue allows continuing; still choose stop if done, blocked, missing input, or unsafe or uncertain.",
+          ? "The stop is fixed: record stop."
+          : "Still record stop if the work is done, blocked, uncertain or needs the user.",
       ].join("\n")
-    : automaticForce
-      ? "Automatic force threshold reached. Choose continue only for clearly unfinished authorized work needing no user input; else stop."
-      : "No preparation supplied. Choose continue only for clearly unfinished authorized work needing no user input; else stop.";
+    : "Choose continue only for clearly unfinished, authorized work that needs no user input; else stop.";
 
   return [
     automaticForce
       ? "Automatic supercompact: record continuation decision before the handoff."
       : "Record the continuation decision before the handoff.",
-    "Use current conversation and authorization boundaries; don't invent or broaden work.",
     preparationGuidance,
     ...(continuationOverride
       ? [
@@ -684,7 +675,6 @@ export function buildDecisionPrompt(
 export function buildSummaryPrompt(
   extraContext: string,
   preparation?: ConfirmedPreparationContext,
-  automaticForce = false,
   continuation?: ContinuationAction,
 ): string {
   const emphasis = preparation
@@ -693,7 +683,6 @@ export function buildSummaryPrompt(
           ? `${noConfirmAuthorizationSubject(preparation.authorization)} authorized:`
           : "User confirmed:",
         "<authorized-preparation>",
-        `Authorization: ${preparation.authorization ? noConfirmAuthorizationLabel(preparation.authorization) : "final user confirmation"}`,
         `Expected continuation: ${preparation.expectedContinuation}`,
         `Exact next action: ${preparation.nextAction}`,
         ...(preparation.runExtraContext
@@ -703,28 +692,25 @@ export function buildSummaryPrompt(
           ? [`Agent summary emphasis: ${preparation.agentExtraContext}`]
           : []),
         "</authorized-preparation>",
-        preparation.expectedContinuation === "stop"
-          ? "Authorized stop is a hard constraint; keep continuation as stop."
-          : "Preserve this intent and exact next action in the handoff.",
-        ...(continuation ? [`Recorded continuation: ${continuation}.`] : []),
+        ...(continuation === "stop"
+          ? []
+          : ["Keep this next action in the handoff."]),
       ].join("\n")
-    : automaticForce
-      ? `Automatic force threshold reached. Preserve objective, constraints, progress, and one exact next action. Keep recorded continuation (${continuation ?? "established"}); don't invent optional work.`
-      : extraContext.trim()
-        ? [
-            "User extra context (prioritize within recorded continuation and scope):",
-            "<extra-context>",
-            extraContext.trim(),
-            "</extra-context>",
-          ].join("\n")
-        : "";
+    : extraContext.trim()
+      ? [
+          "From the user, to prioritize within the scope:",
+          "<extra-context>",
+          extraContext.trim(),
+          "</extra-context>",
+        ].join("\n")
+      : "";
 
   return [
-    "Write the canonical working-memory handoff before compaction using the full current context, including earlier summaries.",
-    `Continuation is already recorded${continuation ? ` as ${continuation}` : ""}. Do not change it, call tools, modify files, or continue the task—output only the Markdown handoff (no wrapper, code fence, or commentary).`,
+    "Write the Markdown handoff that replaces this conversation, from the full context including earlier summaries. The agent that continues sees only the handoff and the latest messages.",
+    `Output only the handoff: no wrapper, code fence, comment or tool call. The continuation is already recorded${continuation ? ` as ${continuation}` : ""}; don't change it or go on with the task.`,
     ...(emphasis ? ["", emphasis] : []),
     "",
-    "Prioritize actionable state over closed history. Section order (omit empty sections except Next action, which is required and last):",
+    "Sections, in this order. Leave out empty ones, except Next action:",
     "- Current objective",
     "- Current direction and authorization boundaries",
     "- Current state",
@@ -736,13 +722,13 @@ export function buildSummaryPrompt(
     "- Next action",
     "",
     "Rules:",
-    "- Separate verified facts from mutable observations (repo/env/service state—include only if continuation-relevant, noting observation time if useful) and unverified reports.",
-    "- If direction changed, state current direction; mention old direction only if needed to prevent wrong continuation, marked obsolete.",
-    "- Preserve established non-obvious constraints, prohibitions, source-of-truth decisions, and their rationale; don't infer new ones.",
-    "- Group relevant resources by non-empty tiers: Needed now, Needed for confirmed upcoming work, Durable references. Give exact file paths and why each matters; no read ledgers or exhaustive lists.",
-    "- Keep reusable environment or test recipes discovered in this session (flags, paths, harness setup) when similar work may continue, even if the task that found them is closed.",
-    "- Next action (last, nothing after): one immediate action, owner if known, and required input/approval—or wait for the user if nothing is authorized.",
-    "- Facts only, compact bullets, third person for the user. Omit commit/blob hashes, forensic IDs, diary narration, and irrelevant closed history.",
+    "- Facts only, in compact bullets. Keep apart what was verified, what was only reported, and what may have changed since.",
+    "- Give the current direction. Mention an old one only if that prevents a wrong turn, and mark it obsolete.",
+    "- Keep constraints, prohibitions and decisions with their reasons; don't infer new ones.",
+    "- Resources: exact file paths and why each matters, grouped as needed now, needed for confirmed upcoming work, and reference. No list of everything read.",
+    "- Keep recipes for environments and tests that similar work could reuse (flags, paths, setup).",
+    "- Next action: one immediate action, its owner, and the input or approval it needs; or wait for the user. Nothing comes after it.",
+    "- Write about the user in the third person. Leave out how the work went, closed history that no longer matters, and hashes and IDs that later work doesn't need.",
   ].join("\n");
 }
 
@@ -767,7 +753,7 @@ export function buildContinuationMessage(
 ): string {
   const directive =
     parsed.action === "continue"
-      ? "Continue the authorized incomplete work now using this summary (don't repeat completed work or merely acknowledge). Respect all recorded constraints; don't broaden scope or duplicate sources of truth."
+      ? "Continue the authorized unfinished work now, within the recorded constraints. Don't only acknowledge this, and don't repeat finished work."
       : "Do not auto-continue. Keep this summary as context and wait for the user.";
   const preparation = parsed.preparation
     ? [
@@ -813,7 +799,7 @@ export function buildContinuationMessage(
     ...preparation,
     "## File-reference guidance",
     "",
-    "Listed resources are references, not proof of current state or a reading checklist. Prior conversation was compacted, so files read earlier may no longer be in context—re-read any file whose exact contents matter.",
+    "Listed resources are references, not proof of the current state or a reading list. Since files read earlier may no longer be in context, re-read any file whose exact contents matter.",
     "",
     ...(options.hasTranscript
       ? [
@@ -827,7 +813,7 @@ export function buildContinuationMessage(
       ? [
           "## Summary",
           "",
-          "The compaction summary at the start of this context describes the state at compaction. It was written after the earlier messages between it and this message, so it takes precedence over those messages where they differ. Next action:",
+          "The compaction summary at the start of this context is newer than the messages between it and this one, and wins where they differ. Next action:",
           "",
           nextActionSection(parsed.summary) ?? "See the summary.",
         ]
@@ -1457,7 +1443,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
               content: buildSummaryPrompt(
                 extraContext,
                 preparation,
-                automaticForce,
                 preparation.expectedContinuation,
               ),
               display: false,
@@ -1507,7 +1492,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
           content: buildSummaryPrompt(
             request.extraContext,
             request.preparation,
-            request.automaticForce,
             request.action,
           ),
           display: false,
