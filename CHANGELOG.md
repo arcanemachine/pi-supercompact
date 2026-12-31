@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.18.1 - 2026-12-31
 
 - Fix a choice from an earlier sitting coming back when you resumed a session and then ran `/reload`: `agent-driven-allow`, `agent-driven-deny`, `auto-enable`, `auto-disable` and `status`. These choices are no longer saved in the session.
 - Summaries of sections mark more clearly what was only proposed or considered, and leave out fixed problems and old measurements.
