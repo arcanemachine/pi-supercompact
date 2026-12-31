@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Summaries of sections mark more clearly what was only proposed or considered, and leave out fixed problems and old measurements.
+
 ## 0.18.0 - 2026-12-31
 
 - Hide or show the footer status with `/supercompact status [show|hide]`, or by default with the `showStatus` setting.
