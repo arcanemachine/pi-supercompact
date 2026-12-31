@@ -152,6 +152,8 @@ After `/supercompact agent-driven-allow`, or with the matching [settings](#confi
 
 It cannot pick about the latest 20k tokens. You see a row for each part, and `/supercompact section --undo` brings back one after the other. The permission that asks for confirmation does not cover sections, and `reviewSections` does not apply to the ones that the agent starts itself.
 
+When the permission changes, a hidden line tells the agent with the next message. With a permission from the settings or a flag, it comes with the first one.
+
 ### Bring back a section
 
 ```text
@@ -229,6 +231,8 @@ settings are ignored for untrusted projects.
 - `checkSummary` defaults to `true`. Set it to `false` to use the summary of a full supercompaction as the agent wrote it. Summaries of sections are always checked.
 
 For one Pi process, `--supercompact-auto` enables automatic supercompact and `--no-supercompact-auto` disables it. If both are supplied, the negative flag wins. Live `/supercompact auto-enable` or `/supercompact auto-disable` settings override flags; flags override trusted project or global configuration. These controls affect automatic triggering only, not the extension's tools or manual `/supercompact` commands.
+
+`--supercompact-agent-allow` lets the agent compact by itself in one Pi process, like `/supercompact agent-driven-allow`. That command and `agent-driven-deny` override it.
 
 Prepared `run` never opens a confirmation dialog—the command is the authorization. Config-authorized agent-driven requests follow this table:
 

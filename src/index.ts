@@ -10,6 +10,7 @@ import {
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionContext,
+  type SessionEntry,
   type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -82,6 +83,22 @@ const SESSION_PERMISSION_ENTRY_TYPE = "pi-supercompact:session-permission";
 const SESSION_AUTOMATIC_ENTRY_TYPE = "pi-supercompact:session-automatic";
 const SECTION_REQUEST_TYPE = "pi-supercompact:section-request";
 const SECTION_GO_ON_TYPE = "pi-supercompact:section-go-on";
+const PERMISSION_TYPE = "pi-supercompact:permission";
+/** For an agent that has not been told yet. Without permission, it gets none. */
+const PERMISSION_AT_START: Partial<Record<ToldPermission, string>> = {
+  allowed:
+    "You may compact this conversation yourself, without asking: finished parts with `supercompact_section`, several at once if you like, or all of it with `supercompact`.",
+  confirm:
+    "You may request a full compaction of this conversation with `supercompact`. The user confirms each request.",
+};
+const PERMISSION_CHANGED: Record<ToldPermission, string> = {
+  allowed:
+    "The user now lets you compact this conversation yourself, without asking: finished parts with `supercompact_section`, several at once if you like, or all of it with `supercompact`.",
+  once: "The user now lets you compact this conversation yourself one time, without asking: finished parts with `supercompact_section`, several at once if you like, or all of it with `supercompact`.",
+  confirm:
+    "You may now request a full compaction of this conversation with `supercompact`. The user confirms each request.",
+  denied: "You may no longer compact this conversation yourself.",
+};
 const DECISION_TOOL_NAME = "record_supercompact_decision";
 const AGENT_TOOL_NAME = "supercompact";
 const SECTION_TOOL_NAME = "supercompact_section";
@@ -160,6 +177,7 @@ export interface ParsedSuperSummary {
 export interface ConfirmedPreparationContext {
   authorization?:
     | "session-no-confirm"
+    | "flag-no-confirm"
     | "configured-no-confirm"
     | "prepared-no-confirm"
     | "one-shot-no-confirm"
@@ -186,6 +204,8 @@ type RequestPhase =
 type AgentPermission = "allowed" | "allowed-noconfirm" | "denied";
 type ConfiguredPermission = AgentPermission;
 type SessionPermissionOverride = "allowed-noconfirm" | "denied";
+/** What the agent is told that it may do. */
+type ToldPermission = "allowed" | "once" | "confirm" | "denied";
 
 interface SessionPermissionEntryData {
   permission: SessionPermissionOverride;
@@ -541,6 +561,9 @@ function noConfirmAuthorizationLabel(
   if (authorization === "session-no-confirm") {
     return "live-session no-confirm permission";
   }
+  if (authorization === "flag-no-confirm") {
+    return "no-confirm permission by flag";
+  }
   if (authorization === "configured-no-confirm") {
     return "configured no-confirm permission";
   }
@@ -801,7 +824,7 @@ export function buildSummaryPrompt(
     "- Next action",
     "",
     "Rules:",
-    "- Facts only, in compact bullets. Keep apart what was verified, what was only reported, and what may have changed since.",
+    "- Facts only, in compact bullets. Keep apart what was verified, what was not tested, what was only reported, and what may have changed since.",
     "- Give the current direction. Mention an old one only if that prevents a wrong turn, and mark it obsolete.",
     "- Keep constraints, prohibitions and decisions with their reasons; don't infer new ones.",
     "- Resources: exact file paths and why each matters, grouped as needed now, needed for confirmed upcoming work, and reference. No list of everything read.",
@@ -1035,6 +1058,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     type: "boolean",
     description: "Disable automatic supercompaction for this Pi process",
   });
+  pi.registerFlag("supercompact-agent-allow", {
+    type: "boolean",
+    description: "Let the agent compact by itself in this Pi process",
+  });
 
   pi.registerEntryRenderer(CONTINUATION_OUTCOME_ENTRY_TYPE, (entry) => {
     const message =
@@ -1158,8 +1185,81 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     { messageTypes: ["assistant"] },
   );
 
+  const isAllowedByFlag = (): boolean =>
+    pi.getFlag("supercompact-agent-allow") === true;
+
   const effectivePermission = (): AgentPermission =>
-    sessionPermissionOverride ?? configuredPermission;
+    sessionPermissionOverride ??
+    (isAllowedByFlag() ? "allowed-noconfirm" : configuredPermission);
+
+  /**
+   * What to tell the agent about its permission, if it does not know yet. The
+   * message comes last and then stays, so it costs no prompt cache.
+   */
+  const createPermissionMessage = (ctx: ExtensionContext) => {
+    // Its own prompts say what to do. The agent is told afterwards.
+    if (supercompactionIsActive()) return undefined;
+
+    const configured = effectivePermission();
+    const permission: ToldPermission = oneShotNoConfirmGrant
+      ? "once"
+      : configured === "allowed-noconfirm"
+        ? "allowed"
+        : configured === "allowed" && ctx.hasUI
+          ? "confirm"
+          : "denied";
+    const namedTools = {
+      allowed: [AGENT_TOOL_NAME, SECTION_TOOL_NAME],
+      once: [AGENT_TOOL_NAME, SECTION_TOOL_NAME],
+      confirm: [AGENT_TOOL_NAME],
+      denied: [],
+    }[permission];
+    if (unavailableToolsMessage(namedTools)) return undefined;
+
+    const readLastTold = (entries: SessionEntry[]) =>
+      entries
+        .flatMap((entry) =>
+          entry.type === "custom_message" &&
+          entry.customType === PERMISSION_TYPE &&
+          isRecord(entry.details)
+            ? [entry.details]
+            : [],
+        )
+        .at(-1);
+    // A compaction can have removed the message from the context.
+    const lastTold = readLastTold(
+      ctx.sessionManager
+        .buildSessionProjection()
+        .entries.flatMap(({ sourceEntry, messages }) =>
+          messages.length > 0 ? [sourceEntry] : [],
+        ),
+    );
+    // Each one-time permission is a new one.
+    const grantId = oneShotNoConfirmGrant?.id;
+    if (
+      (lastTold?.permission ?? "denied") === permission &&
+      lastTold?.grantId === grantId
+    ) {
+      return undefined;
+    }
+
+    const branch = ctx.sessionManager.getBranch();
+    const isChange =
+      lastTold !== undefined ||
+      (!readLastTold(branch) &&
+        branch.some(
+          (entry) =>
+            entry.type === "message" && entry.message.role === "assistant",
+        ));
+    return {
+      customType: PERMISSION_TYPE,
+      content:
+        (isChange ? undefined : PERMISSION_AT_START[permission]) ??
+        PERMISSION_CHANGED[permission],
+      display: false,
+      details: { permission, ...(grantId ? { grantId } : {}) },
+    };
+  };
 
   const cliAutomaticOverride = (): boolean | undefined => {
     const enabled = pi.getFlag("supercompact-auto") === true;
@@ -1190,7 +1290,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
           ? "Supercompact: preparing 🗜️ "
           : oneShotNoConfirmGrant
             ? "Supercompact: agent-driven-allow-once 🗜️ "
-            : sessionPermissionOverride === "allowed-noconfirm"
+            : effectivePermission() === "allowed-noconfirm" &&
+                (sessionPermissionOverride || isAllowedByFlag())
               ? "Supercompact: agent-driven-allow 🗜️ "
               : undefined;
     ctx.ui.setStatus(STATUS_KEY, status);
@@ -1807,7 +1908,9 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     if (permission === "allowed-noconfirm") {
       return {
         permission,
-        noConfirmAuthorization: "configured-no-confirm",
+        noConfirmAuthorization: isAllowedByFlag()
+          ? "flag-no-confirm"
+          : "configured-no-confirm",
       };
     }
     return { permission };
@@ -2431,8 +2534,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return messages && { messages };
   });
 
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", (event, ctx) => {
     runPromptOptions = event.systemPromptOptions;
+    const message = createPermissionMessage(ctx);
+    return message && { message };
   });
 
   // The last event before a request, so it has the changes of other extensions.

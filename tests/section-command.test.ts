@@ -84,6 +84,9 @@ function createHarness(
     /** Adds messages before the three requests. */
     prepareSession?: (session: SessionManager) => void;
     navigationCancelled?: boolean;
+    flags?: Record<string, boolean>;
+    /** Starts with an empty session. */
+    isNew?: boolean;
     /** Makes the first and the third answer long enough to be compacted. */
     padding?: string;
   } = {},
@@ -94,7 +97,7 @@ function createHarness(
     ["first request", `first answer${options.padding ?? ""}`],
     ["second request", `second answer: 80417 ${"details ".repeat(200)}`],
     ["third request", `third answer${options.padding ?? ""}`],
-  ]) {
+  ].slice(options.isNew ? 3 : 0)) {
     session.appendMessage({ role: "user", content: question, timestamp: 0 });
     session.appendMessage(assistant(answer));
   }
@@ -128,7 +131,7 @@ function createHarness(
     },
     registerMessageRenderer: () => {},
     registerMarkdownTransformer: () => {},
-    getFlag: () => undefined,
+    getFlag: (name: string) => options.flags?.[name],
     getThinkingLevel: () => "off",
     sendMessage,
     appendEntry: () => {},
@@ -1802,6 +1805,151 @@ describe("section command", () => {
 
       expect(harness.readContext()).toContain("the secret is 80417");
       expect(harness.ctx.ui.setWidget).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("telling the agent its permission", () => {
+    const START = "You may compact this conversation yourself, without asking";
+    const NOW = "The user now lets you compact this conversation yourself";
+    const ALLOW = { "supercompact-agent-allow": true };
+    const settings = (requiresConfirmation: boolean) => ({
+      "pi-supercompact": {
+        agentRequestsAllowed: true,
+        agentRequestsRequireConfirmation: requiresConfirmation,
+      },
+    });
+
+    /** A run starts, and Pi saves what it is given. Returns the new line. */
+    const startRun = (harness: ReturnType<typeof createHarness>) => {
+      const event = { systemPromptOptions: {} };
+      const message = harness
+        .emit("before_agent_start", event)
+        .find(Boolean)?.message;
+      const { session } = harness;
+      session.appendMessage({ role: "user", content: "go", timestamp: 0 });
+      if (message) {
+        expect(message.display).toBe(false);
+        session.appendCustomMessageEntry(
+          message.customType,
+          message.content,
+          message.display,
+          message.details,
+        );
+      }
+      session.appendMessage(assistant("done"));
+      return message?.content as string | undefined;
+    };
+
+    it.each([
+      ["the flag", { flags: ALLOW }, START],
+      ["the settings", { settings: settings(false) }, START],
+      [
+        "settings that ask first",
+        { settings: settings(true) },
+        "You may request a full compaction",
+      ],
+    ])(
+      "tells it with the first message, by %s, and only once",
+      (_name, options, text) => {
+        const harness = createHarness({ ...options, isNew: true });
+        harness.emit("session_start", { reason: "startup" });
+
+        expect(startRun(harness)).toContain(text);
+        expect(startRun(harness)).toBeUndefined();
+        expect(harness.readSentContext()).toContain(text);
+      },
+    );
+
+    it("says nothing when nothing is allowed", () => {
+      expect(startRun(createHarness({ isNew: true }))).toBeUndefined();
+      expect(startRun(createHarness())).toBeUndefined();
+    });
+
+    it("tells it about each change", async () => {
+      const harness = createHarness();
+
+      await harness.run("agent-driven-allow-once");
+      expect(startRun(harness)).toContain(`${NOW} one time`);
+      await harness.run("agent-driven-allow");
+      expect(startRun(harness)).toContain(`${NOW}, without asking`);
+      await harness.run("agent-driven-deny");
+      expect(startRun(harness)).toBe(
+        "You may no longer compact this conversation yourself.",
+      );
+      expect(startRun(harness)).toBeUndefined();
+    });
+
+    it("tells it again as at the start when a compaction removed that", async () => {
+      const harness = createHarness();
+      await harness.run("agent-driven-allow");
+      expect(startRun(harness)).toContain(NOW);
+      const kept = harness.session.getLeafId()!;
+      harness.session.appendCompaction("all of it", kept, 1);
+
+      expect(startRun(harness)).toContain(START);
+      expect(startRun(harness)).toBeUndefined();
+    });
+
+    it("lets the user's commands override the flag", async () => {
+      const harness = createHarness({ flags: ALLOW });
+      harness.session.appendMessage({
+        role: "user",
+        content: "a",
+        timestamp: 0,
+      });
+      harness.session.appendMessage(assistant("recent ".repeat(16_000)));
+      harness.session.appendMessage(assistant("latest"));
+      const { content } = await harness.callSectionTool();
+      expect(content[0].text).toContain("second request");
+
+      await harness.run("agent-driven-deny");
+      await expect(harness.callSectionTool()).rejects.toThrow(
+        "needs the user's permission",
+      );
+    });
+
+    it("tells it about a second one-time permission", async () => {
+      const harness = createHarness();
+      await harness.run("agent-driven-allow-once");
+      expect(startRun(harness)).toContain(`${NOW} one time`);
+      expect(startRun(harness)).toBeUndefined();
+      await harness.run("agent-driven-deny");
+      await harness.run("agent-driven-allow-once");
+      expect(startRun(harness)).toContain(`${NOW} one time`);
+    });
+
+    it("tells it nothing that needs a confirmation without a UI", () => {
+      const harness = createHarness({ settings: settings(true), isNew: true });
+      harness.ctx.hasUI = false;
+      harness.emit("session_start", { reason: "startup" });
+      expect(startRun(harness)).toBeUndefined();
+    });
+
+    it("waits until a supercompaction is over", async () => {
+      const harness = createHarness();
+      await harness.run("agent-driven-allow");
+      await harness.run("run");
+      expect(startRun(harness)).toBeUndefined();
+      await harness.run("abort");
+      expect(startRun(harness)).toContain(NOW);
+    });
+
+    it("tells it about a denial even when a tool is missing", async () => {
+      const activeTools = ["supercompact", "supercompact_section"];
+      const harness = createHarness({ activeTools });
+      await harness.run("agent-driven-allow");
+      expect(startRun(harness)).toContain(NOW);
+      activeTools.pop();
+      await harness.run("agent-driven-deny");
+      expect(startRun(harness)).toContain("You may no longer");
+    });
+
+    it("does not name tools that are not there", () => {
+      const harness = createHarness({
+        flags: ALLOW,
+        activeTools: ["supercompact"],
+      });
+      expect(startRun(harness)).toBeUndefined();
     });
   });
 

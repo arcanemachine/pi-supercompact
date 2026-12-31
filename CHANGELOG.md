@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Tell the agent whether it may compact by itself: with its first message, and whenever that changes.
+- Summaries name what was not tested, and do not pass off an agent's proposal as the user's decision.
+- Add `--supercompact-agent-allow`, which gives the agent that permission for one Pi process.
+
 ## 0.16.0 - 2026-12-31
 
 - Let the agent compact finished sections by itself, with the permission that already covers full supercompaction (`/supercompact agent-driven-allow`, or the settings without confirmation). If you have set that permission, it now covers sections, too.
