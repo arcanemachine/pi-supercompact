@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.0 - 2026-12-31
 
 - Replace a section while the agent works, before its next step, instead of waiting until it has finished.
 - After `/supercompact section --agent`, the agent goes on by itself. It no longer needs a nudge when it has stopped before the summary was applied.
