@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.0 - 2026-12-31
 
 - Write the summary of a section in the background, so you can keep working. Run `/supercompact section` again when the status says that it is ready. `/supercompact abort` cancels it.
 - Show the result as a `[section compacted]` row that opens the summary with `Ctrl+O`, and say that it worked instead of Pi's "Navigated to selected point".
