@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0 - 2026-12-31
 
 - `/supercompact section --agent [hint]` lets the agent pick the section. If the choice is not clear, it asks you first. Only you can start it: this adds the tool `supercompact_section`, which refuses to work otherwise.
 
