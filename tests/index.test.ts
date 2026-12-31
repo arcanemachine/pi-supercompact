@@ -107,8 +107,8 @@ function createHarness(options: HarnessOptions = {}) {
       expect(transformerOptions).toEqual({ messageTypes: ["assistant"] });
       transformer = value;
     }),
-    registerEntryRenderer: vi.fn((_customType: string, renderer: any) => {
-      entryRenderer = renderer;
+    registerEntryRenderer: vi.fn((type: string, renderer: any) => {
+      if (type === CONTINUATION_OUTCOME_ENTRY_TYPE) entryRenderer = renderer;
     }),
     appendEntry,
     getActiveTools: vi.fn(() => [...activeTools]),
@@ -466,6 +466,7 @@ describe("commands and menu", () => {
     expect(harness.ctx.ui.select).toHaveBeenCalledWith("Supercompact", [
       "Run pre-compaction wrap",
       "Force supercompaction now",
+      "Compact a section",
       "Allow agent-driven requests for this session",
       "Allow the next agent-driven request",
       "Deny agent-driven supercompaction requests for this session",
@@ -633,7 +634,7 @@ describe("commands and menu", () => {
     }
     expect(harness.pi.sendMessage).not.toHaveBeenCalled();
     expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]",
+      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]",
       "error",
     );
   });
@@ -651,6 +652,11 @@ describe("commands and menu", () => {
           "force",
           "force [-c | --continue | -s | --stop]",
           "Compact now; use flags to override continuation",
+        ],
+        [
+          "section",
+          "section [instructions]",
+          "Pick a part of the conversation and compact only that",
         ],
         ["auto-enable", "auto-enable", "Enable automatic supercompaction"],
         ["auto-disable", "auto-disable", "Disable automatic supercompaction"],
@@ -742,7 +748,7 @@ describe("commands and menu", () => {
     }
     expect(harness.pi.sendMessage).not.toHaveBeenCalled();
     expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]",
+      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]",
       "error",
     );
   });
@@ -3058,7 +3064,6 @@ describe("durable continuation outcome", () => {
       await recordSummaryDecision(harness, continuation);
       harness.handlers.get("agent_settled")?.({}, harness.ctx);
 
-      expect(harness.pi.registerEntryRenderer).toHaveBeenCalledOnce();
       expect(harness.pi.registerEntryRenderer).toHaveBeenCalledWith(
         CONTINUATION_OUTCOME_ENTRY_TYPE,
         expect.any(Function),

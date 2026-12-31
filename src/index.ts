@@ -1,14 +1,42 @@
 import { join } from "node:path";
 import {
+  BorderedLoader,
   CONFIG_DIR_NAME,
+  convertToLlm,
   getAgentDir,
   SettingsManager,
   type ContextEvent,
   type ExtensionAPI,
+  type ExtensionCommandContext,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import {
+  buildSectionRows,
+  getReplacedEntryIds,
+  getSectionEditor,
+  measureSection,
+  prepareSectionEdits,
+  SECTION_MARKER_TYPE,
+  type SectionMarker,
+  type SectionPick,
+  type SectionRange,
+  type SectionRow,
+  type SectionRows,
+} from "./section.js";
+import {
+  buildSectionConfirmation,
+  describeSavings,
+  previewWords,
+  SectionPicker,
+} from "./section-picker.js";
+import {
+  summarizeSection,
+  type ModelMessage,
+  type ModelReply,
+  type SectionSummary,
+} from "./section-summary.js";
 
 const PREPARATION_REQUEST_TYPE = "pi-supercompact:preparation-request";
 const DECISION_REQUEST_TYPE = "pi-supercompact:decision-request";
@@ -29,7 +57,9 @@ const DEFAULT_FORCE_AT_PERCENT = 90;
 const INVALID_THRESHOLDS_MESSAGE =
   "automatic supercompact thresholds must be between 0 and 100, with prepareAtPercent below forceAtPercent";
 const USAGE =
-  "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]";
+  "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]";
+
+const SESSION_ENDED = new Error("The session ended.");
 
 const CONTINUATION_OPTIONS: Array<[string, ContinuationAction]> = [
   ["-c", "continue"],
@@ -850,6 +880,19 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return staticComponent(message ? [message] : []);
   });
 
+  pi.registerEntryRenderer<SectionMarker>(SECTION_MARKER_TYPE, (entry) => {
+    const marker = entry.data;
+    return staticComponent(
+      marker
+        ? [
+            `Compacted a section: ${describeSavings(marker)}`,
+            `  From: "${marker.from}"`,
+            `  To:   "${marker.to}"`,
+          ]
+        : [],
+    );
+  });
+
   let request: SupercompactRequest | undefined;
   /** Shown by Pi's expandable compaction row, so the reply need not repeat it. */
   let latestCompactionSummary: string | undefined;
@@ -868,6 +911,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   let confirmationId: string | undefined;
   let confirmationAbortController: AbortController | undefined;
   let confirmationRevoked = false;
+  let sectionRun: AbortController | undefined;
+  let replacedSystemPrompt: ContextMessage | undefined;
   const abortedConfirmationIds = new Set<string>();
   const activeDecisionToolCallIds = new Set<string>();
 
@@ -1818,6 +1863,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", (event, ctx) => {
+    replacedSystemPrompt = undefined;
     refreshLatestCompactionSummary(ctx);
     const canceledPreparation = Boolean(
       (preparationGrant && !preparationGrant.consumed) || confirmationId,
@@ -1862,6 +1908,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
+    sectionRun?.abort(SESSION_ENDED);
+    replacedSystemPrompt = undefined;
     latestCompactionSummary = undefined;
     const canceledPreparation = Boolean(
       (preparationGrant && !preparationGrant.consumed) || confirmationId,
@@ -1889,7 +1937,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("context", (event) => {
+  /** Leave out what only served a finished workflow. Undefined when nothing does. */
+  const removeWorkflowMessages = (
+    allMessages: ContextMessage[],
+  ): ContextMessage[] | undefined => {
     const activeDecisionRequestId =
       request?.phase === "queued-decision" ||
       request?.phase === "awaiting-decision"
@@ -1912,7 +1963,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
     let latestContextIndex = -1;
     const restoredSummaries = new Set<string>();
-    event.messages.forEach((message, index) => {
+    allMessages.forEach((message, index) => {
       if (!isRestoredContextMessage(message)) return;
       latestContextIndex = index;
       const summary = summaryFromDetails(message.details);
@@ -1922,7 +1973,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     let changed = false;
     const messages: ContextMessage[] = [];
 
-    event.messages.forEach((message, index) => {
+    allMessages.forEach((message, index) => {
       if (isPreparationRequestMessage(message)) {
         if (preparationIdFromDetails(message.details) === activePreparationId) {
           messages.push(message);
@@ -2018,7 +2069,28 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       messages.push(message);
     });
 
-    return changed ? { messages } : undefined;
+    return changed ? messages : undefined;
+  };
+
+  pi.on("context", (event) => {
+    const messages = removeWorkflowMessages(event.messages);
+    return messages && { messages };
+  });
+
+  // Extensions can replace the whole system prompt of a run. Pi does not store
+  // that, so a side conversation needs a copy to share the prompt cache.
+  pi.on("context_with_system", (event) => {
+    const system = event.messages.filter(
+      (message) => message.role === "system",
+    );
+    replacedSystemPrompt =
+      system.length === 1 && system[0].content ? system[0] : undefined;
+  });
+
+  // Another extension can start a turn at any time. It would share the
+  // provider session with the side conversations.
+  pi.on("agent_start", () => {
+    sectionRun?.abort(new Error("A new turn started."));
   });
 
   pi.on("tool_call", (event) => {
@@ -2584,12 +2656,231 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     if (shouldAbortAgentTurn) ctx.abort();
   };
 
+  const readSectionRows = (ctx: ExtensionContext): SectionRows => {
+    const { entries, messages } = ctx.sessionManager.buildSessionProjection();
+    return buildSectionRows(
+      entries,
+      new Set(removeWorkflowMessages(messages) ?? messages),
+    );
+  };
+
+  const askInSideConversation = async (
+    thread: ModelMessage[],
+    ctx: ExtensionContext,
+    signal: AbortSignal,
+  ): Promise<ModelReply> => {
+    if (!ctx.model) throw new Error("No model is selected.");
+    const { messages } = ctx.sessionManager.buildSessionProjection();
+    const sent = removeWorkflowMessages(messages) ?? messages;
+    const conversation = replacedSystemPrompt
+      ? [
+          replacedSystemPrompt,
+          ...sent.filter((message) => message.role !== "system"),
+        ]
+      : sent;
+    const thinkingLevel = pi.getThinkingLevel();
+    const reply = await ctx.modelRegistry
+      .streamSimple(
+        ctx.model,
+        { messages: [...convertToLlm(conversation), ...thread] },
+        {
+          // The session's own ID lets the provider reuse its prompt cache.
+          sessionId: ctx.sessionManager.getSessionId(),
+          reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
+          signal,
+        },
+      )
+      .result();
+    // The usage of a stopped request counts too, but not in another session.
+    if (reply.usage.totalTokens > 0 && signal.reason !== SESSION_ENDED) {
+      pi.appendUsage({
+        kind: "supercompact-section",
+        provider: reply.provider,
+        model: reply.model,
+        usage: reply.usage,
+      });
+    }
+    signal.throwIfAborted();
+    return reply;
+  };
+
+  /** Undefined when the user cancels. */
+  const runSectionSummary = async (
+    rows: SectionRow[],
+    range: SectionRange,
+    instructions: string,
+    ctx: ExtensionContext,
+  ): Promise<SectionSummary | undefined> => {
+    const run = new AbortController();
+    sectionRun = run;
+    let canceled = false;
+    try {
+      return await ctx.ui.custom<SectionSummary | undefined>(
+        (tui, theme, _keybindings, done) => {
+          const showStep = (step: string): BorderedLoader => {
+            const loader = new BorderedLoader(tui, theme, step);
+            loader.onAbort = () => {
+              canceled = true;
+              run.abort();
+            };
+            return loader;
+          };
+          let loader = showStep("Writing the summary");
+          summarizeSection(
+            {
+              firstMessage: rows[range.first].text,
+              lastMessage: rows[range.last].text,
+              messageBefore: rows[range.first - 1]?.text,
+              messageAfter: rows[range.last + 1]?.text,
+              instructions: instructions || undefined,
+            },
+            (thread) => askInSideConversation(thread, ctx, run.signal),
+            (step) => {
+              loader.dispose();
+              loader = showStep(step);
+              tui.requestRender();
+            },
+          ).then(done, (error: unknown) => {
+            if (!canceled && run.signal.reason !== SESSION_ENDED) {
+              notify(
+                ctx,
+                `The section was not compacted. ${error instanceof Error ? error.message : String(error)}`,
+                "error",
+              );
+            }
+            done(undefined);
+          });
+          return {
+            render: (width) => loader.render(width),
+            invalidate: () => loader.invalidate(),
+            handleInput: (data) => loader.handleInput(data),
+            dispose: () => loader.dispose(),
+          };
+        },
+      );
+    } finally {
+      sectionRun = undefined;
+    }
+  };
+
+  const supercompactionIsActive = (): boolean =>
+    Boolean(
+      request ||
+      confirmationId ||
+      (preparationGrant && !preparationGrant.consumed),
+    );
+
+  const compactSection = async (
+    instructions: string,
+    ctx: ExtensionCommandContext,
+  ): Promise<void> => {
+    const editor = getSectionEditor(ctx.sessionManager);
+    const source = readSectionRows(ctx);
+    const { rows } = source;
+    const obstacle =
+      ctx.mode !== "tui"
+        ? "Section compaction needs Pi's terminal interface."
+        : !editor
+          ? "This version of Pi cannot compact a section."
+          : !ctx.model
+            ? "No model is selected."
+            : !ctx.isIdle()
+              ? "Wait for the agent to finish before compacting a section."
+              : supercompactionIsActive() || sectionRun
+                ? "Another supercompaction is active."
+                : rows.length === 0
+                  ? "There are no messages to compact."
+                  : undefined;
+    if (obstacle || !editor) {
+      notify(ctx, obstacle ?? "", "error");
+      return;
+    }
+
+    const range = await ctx.ui.custom<SectionPick | undefined>(
+      (tui, theme, keybindings, done) =>
+        new SectionPicker(tui, theme, keybindings, source, done),
+    );
+    if (!range) return;
+
+    const summary = await runSectionSummary(rows, range, instructions, ctx);
+    if (!summary) return;
+
+    let { text } = summary;
+    for (;;) {
+      const size = measureSection(rows, range, text);
+      if (size.after >= size.before) {
+        notify(
+          ctx,
+          `The section was not compacted: the summary (~${size.after} tokens) is not smaller than the section (~${size.before}).`,
+          "warning",
+        );
+        return;
+      }
+      const yes = "Yes";
+      const view = "View or edit the summary";
+      const choice = await ctx.ui.select(
+        buildSectionConfirmation(
+          {
+            from: rows[range.first].text,
+            to: rows[range.end].text,
+            hasReplies: range.last > range.end,
+          },
+          size,
+          summary.openPoints,
+        ),
+        [yes, view, "Cancel"],
+      );
+      if (choice === view) {
+        text = (await ctx.ui.editor("Section summary", text))?.trim() || text;
+        continue;
+      }
+      if (choice !== yes) return;
+
+      const entryIds = getReplacedEntryIds(rows, range);
+      const current = new Set(
+        readSectionRows(ctx).rows.flatMap((row) => row.replaceableEntryIds),
+      );
+      if (
+        !ctx.isIdle() ||
+        supercompactionIsActive() ||
+        !entryIds.every((id) => current.has(id))
+      ) {
+        await ctx.ui.editor(
+          "Not compacted: the conversation changed meanwhile. The summary, to copy:",
+          text,
+        );
+        return;
+      }
+      const markerId = prepareSectionEdits(
+        editor,
+        {
+          ...size,
+          from: previewWords(rows[range.first].text),
+          to: previewWords(rows[range.end].text),
+          entryIds,
+        },
+        text,
+      );
+      const { cancelled } = await ctx.navigateTree(markerId);
+      if (cancelled) {
+        notify(
+          ctx,
+          "The section was not compacted: another extension prevented it.",
+          "error",
+        );
+      }
+      return;
+    }
+  };
+
   const showContextEditor = async (
     title: string,
     ctx: ExtensionContext,
   ): Promise<string | undefined> => ctx.ui.editor(title, "");
 
-  const showCommandMenu = async (ctx: ExtensionContext): Promise<void> => {
+  const showCommandMenu = async (
+    ctx: ExtensionCommandContext,
+  ): Promise<void> => {
     if (!ctx.hasUI) {
       notify(
         ctx,
@@ -2601,6 +2892,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
     const run = "Run pre-compaction wrap";
     const force = "Force supercompaction now";
+    const section = "Compact a section";
     const allow = "Allow agent-driven requests for this session";
     const allowOnce = "Allow the next agent-driven request";
     const deny = "Deny agent-driven supercompaction requests for this session";
@@ -2612,6 +2904,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const choice = await ctx.ui.select("Supercompact", [
       run,
       force,
+      section,
       allow,
       allowOnce,
       deny,
@@ -2632,6 +2925,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         ctx,
       );
       if (extraContext !== undefined) startForce(extraContext, ctx);
+    } else if (choice === section) {
+      await compactSection("", ctx);
     } else if (choice === allow) {
       allowAgentRequests(ctx);
     } else if (choice === allowOnce) {
@@ -2681,6 +2976,11 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
           value: "force",
           label: "force [-c | --continue | -s | --stop]",
           description: "Compact now; use flags to override continuation",
+        },
+        {
+          value: "section",
+          label: "section [instructions]",
+          description: "Pick a part of the conversation and compact only that",
         },
         {
           value: "auto-enable",
@@ -2750,6 +3050,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
             parsed.continuationOverride,
           );
         }
+      } else if (action === "section") {
+        await compactSection(remainder, ctx);
       } else if (action === "auto-enable" && !remainder) {
         setAutomaticMode(true, ctx);
       } else if (action === "auto-disable" && !remainder) {
