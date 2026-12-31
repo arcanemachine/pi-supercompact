@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.0 - 2026-12-31
 
 - Let the agent compact finished sections by itself, with the permission that already covers full supercompaction (`/supercompact agent-driven-allow`, or the settings without confirmation). If you have set that permission, it now covers sections, too.
 - Compact several sections at once. Their summaries are written at the same time and applied together.
