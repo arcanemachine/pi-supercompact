@@ -11,7 +11,7 @@ type ContextMessage = ContextEvent["messages"][number];
 export const SECTION_MARKER_TYPE = "pi-supercompact:section";
 
 const SUMMARY_NOTE =
-  "[Summary of a compacted section of this conversation. It replaces the original messages.]";
+  "Summary of a compacted section of this conversation. It replaces the original messages.";
 
 /** One message to pick, with the entries that belong to it. */
 export interface SectionRow {
@@ -37,8 +37,10 @@ export interface SectionRange {
 }
 
 export interface SectionPick extends SectionRange {
-  /** The row that was chosen as the end. The rows after it are its replies. */
+  /** The later of the two picked rows. The rows after it are its replies. */
   end: number;
+  /** What is selected, in the words that the list showed. */
+  description: string;
 }
 
 export interface SectionSize {
@@ -48,7 +50,8 @@ export interface SectionSize {
 
 export interface SectionMarker extends SectionSize {
   from: string;
-  to: string;
+  /** Absent when one message was picked. */
+  to?: string;
   entryIds: string[];
 }
 
@@ -143,22 +146,35 @@ export function sumTokens(rows: SectionRow[], range: SectionRange): number {
     .reduce((sum, row) => sum + row.tokens, 0);
 }
 
-function buildReplacementText(summary: string): string {
-  return `${SUMMARY_NOTE}\n\n${summary.trim()}`;
+/** What the model gets in place of the section. */
+export function buildReplacementText(
+  summary: string,
+  entryIds: string[],
+  sessionIsSaved: boolean,
+): string {
+  const [first, last] = [entryIds.at(0), entryIds.at(-1)];
+  const place =
+    first === last
+      ? `in the entry with the ID ${first}`
+      : `from the entry with the ID ${first} to the one with the ID ${last}`;
+  const note = sessionIsSaved
+    ? `${SUMMARY_NOTE} They are still in this session's JSONL file (\`$PI_SESSION_FILE\` in bash), ${place}. Search them only if a needed detail is missing. Never read the whole file: single lines can exceed 100k characters, so select the entries and truncate long fields.`
+    : SUMMARY_NOTE;
+  return `[${note}]\n\n${summary.trim()}`;
 }
 
 /** Characters / 4 for both sizes, as Pi counts them. */
 export function measureSection(
   rows: SectionRow[],
   range: SectionRange,
-  summary: string,
+  replacement: string,
 ): SectionSize {
   const kept = rows
     .slice(range.first, range.last + 1)
     .reduce((sum, row) => sum + row.keptTokens, 0);
   return {
     before: sumTokens(rows, range),
-    after: kept + Math.ceil(buildReplacementText(summary).length / 4),
+    after: kept + Math.ceil(replacement.length / 4),
   };
 }
 
@@ -195,13 +211,13 @@ export function getSectionEditor(
 export function prepareSectionEdits(
   editor: SectionEditor,
   marker: SectionMarker,
-  summary: string,
+  replacement: string,
 ): string {
   const leafId = editor.getLeafId();
   const [first, ...others] = marker.entryIds;
   if (!leafId || !first) throw new Error("The section has nothing to replace.");
   try {
-    editor.appendContextEdit(first, { content: buildReplacementText(summary) });
+    editor.appendContextEdit(first, { content: replacement });
     for (const id of others) editor.appendContextEdit(id, null);
     return editor.appendCustomEntry(SECTION_MARKER_TYPE, marker);
   } finally {

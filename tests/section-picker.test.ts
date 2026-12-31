@@ -18,6 +18,7 @@ const KEYS: Record<string, string> = {
 const [UP, DOWN, PAGE_UP, , ENTER, ESCAPE] = Object.values(KEYS);
 const TAB = "\t";
 const HOME = "\u001b[H";
+const END = "\u001b[F";
 
 function row(
   role: SectionRow["role"],
@@ -69,12 +70,14 @@ describe("section picker", () => {
     expect(list()).toEqual(["      0  one", "    12k  two", "  > 14k  three"]);
   });
 
-  it("restarts the count at the picked message", () => {
+  it("counts the section on both sides of the marked message", () => {
     const { list, press } = createPicker();
 
     press(HOME, DOWN, ENTER, DOWN);
+    expect(list()).toEqual(["    14k  one", " ┌•  2k  two", " └>  9k  three"]);
 
-    expect(list()).toEqual(["        one", " ┌  2k  two", " └> 9k  three"]);
+    press(UP, UP);
+    expect(list()).toEqual([" ┌> 14k  one", " └•  2k  two", "     9k  three"]);
   });
 
   it("returns a section with the replies to its last message", () => {
@@ -82,7 +85,9 @@ describe("section picker", () => {
 
     press(HOME, ENTER, DOWN, ENTER);
 
-    expect(done).toHaveBeenCalledExactlyOnceWith({ first: 0, end: 2, last: 4 });
+    expect(done).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ first: 0, end: 2, last: 4 }),
+    );
   });
 
   it("returns a single message with its replies", () => {
@@ -90,7 +95,9 @@ describe("section picker", () => {
 
     press(HOME, ENTER, ENTER);
 
-    expect(done).toHaveBeenCalledExactlyOnceWith({ first: 0, end: 0, last: 1 });
+    expect(done).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ first: 0, end: 0, last: 1 }),
+    );
   });
 
   it("covers only the picked message when agent messages are listed", () => {
@@ -98,15 +105,82 @@ describe("section picker", () => {
 
     press(TAB, HOME, DOWN, ENTER, DOWN, DOWN, ENTER);
 
-    expect(done).toHaveBeenCalledExactlyOnceWith({ first: 1, end: 3, last: 3 });
+    expect(done).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ first: 1, end: 3, last: 3 }),
+    );
   });
 
-  it("does not move the end before the start", () => {
+  it("returns the same section from bottom to top as from top to bottom", () => {
+    const down = createPicker();
+    const up = createPicker();
+
+    down.press(HOME, ENTER, DOWN, ENTER);
+    up.press(HOME, DOWN, ENTER, UP, ENTER);
+
+    expect(down.done).toHaveBeenCalledOnce();
+    expect(up.done.mock.calls).toEqual(down.done.mock.calls);
+  });
+
+  it("includes the replies to the lower message when going up", () => {
     const { done, press } = createPicker();
 
-    press(HOME, DOWN, ENTER, UP, PAGE_UP, HOME, ENTER);
+    press(HOME, DOWN, ENTER, HOME, ENTER);
 
-    expect(done).toHaveBeenCalledExactlyOnceWith({ first: 2, end: 2, last: 4 });
+    expect(done).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ first: 0, end: 2, last: 4 }),
+    );
+  });
+
+  describe("title", () => {
+    // Four messages, of which the last has no reply yet.
+    const rows = [
+      ...CONVERSATION,
+      row("assistant", "three: reply", 10),
+      row("user", "four", 10),
+    ];
+
+    it.each([
+      ["Compact a section: pick one end", []],
+      ["Compact 1 message + agent responses", [HOME, ENTER]],
+      ["Compact 1 message", [END, ENTER]],
+      ["Compact 2 messages + agent responses", [HOME, DOWN, ENTER, DOWN]],
+      ["Compact 2 messages + agent responses", [HOME, DOWN, ENTER, UP]],
+      // Only the upper message has a response.
+      ["Compact 2 messages + agent responses", [END, ENTER, UP]],
+      ["Compact all messages", [HOME, ENTER, END]],
+      ["Compact all messages", [END, ENTER, HOME]],
+      ["Compact 1 message", [TAB, HOME, ENTER]],
+      ["Compact 3 messages", [TAB, HOME, DOWN, ENTER, DOWN, DOWN]],
+    ])("says %j", (title, keys) => {
+      const { press, render } = createPicker(rows);
+
+      press(...keys);
+
+      expect(render(80)[1].trim()).toBe(title);
+    });
+
+    it("mentions no responses when no picked message has any", () => {
+      const { press, render } = createPicker([
+        ...CONVERSATION,
+        row("user", "four", 10),
+        row("user", "five", 10),
+      ]);
+
+      press(END, UP, UP, ENTER, DOWN);
+
+      expect(render(80)[1].trim()).toBe("Compact 2 messages");
+    });
+
+    it("does not claim all of it when hidden agent messages come first", () => {
+      const { press, render } = createPicker([
+        row("assistant", "kept reply", 10),
+        ...rows,
+      ]);
+
+      press(HOME, ENTER, END);
+
+      expect(render(80)[1].trim()).toBe("Compact 4 messages + agent responses");
+    });
   });
 
   it("keeps a picked agent message listed when the others are hidden", () => {
@@ -123,7 +197,7 @@ describe("section picker", () => {
 
     press(ENTER, ESCAPE);
     expect(done).not.toHaveBeenCalled();
-    expect(render()[1]).toContain("Compact from:");
+    expect(render()[1]).toContain("pick one end");
 
     press(ESCAPE);
     expect(done).toHaveBeenCalledExactlyOnceWith(undefined);
@@ -222,23 +296,39 @@ describe("section labels", () => {
     expect(formatTokens(tokens)).toBe(label);
   });
 
-  it("quotes ten words of each message and the savings", () => {
+  it("quotes ten words of each message and the sizes", () => {
     const text = buildSectionConfirmation(
-      { from: "1 2 3 4 5 6 7 8 9 10 11 12", to: "short", hasReplies: true },
+      {
+        from: "1 2 3 4 5 6 7 8 9 10 11 12",
+        to: "short",
+        description: "3 messages",
+      },
       { before: 9_000, after: 1_000 },
     );
 
     expect(text).toContain('From: "1 2 3 4 5 6 7 8 9 10…"');
-    expect(text).toContain('To:   "short" and its replies');
-    expect(text).toContain("~9k → ~1k tokens (saves ~8k)");
+    expect(text).toContain('To:   "short"');
+    expect(text).toContain("~9k → ~1k tokens");
     expect(text).not.toContain("did not agree");
+  });
+
+  it("quotes a single message once", () => {
+    const size = { before: 9_000, after: 1_000 };
+
+    const text = buildSectionConfirmation(
+      { from: "only this", description: "3 messages" },
+      size,
+    );
+
+    expect(text).toContain('"only this"');
+    expect(text).not.toMatch(/From:|To:/);
   });
 
   it("shows the open points, but not a wall of them", () => {
     const points = Array.from({ length: 40 }, (_, i) => `point ${i}`);
 
     const text = buildSectionConfirmation(
-      { from: "a", to: "b", hasReplies: false },
+      { from: "a", to: "b", description: "3 messages" },
       { before: 9_000, after: 1_000 },
       points.join("\n"),
     );

@@ -13,6 +13,7 @@ import {
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
+  buildReplacementText,
   buildSectionRows,
   getReplacedEntryIds,
   getSectionEditor,
@@ -27,7 +28,8 @@ import {
 } from "./section.js";
 import {
   buildSectionConfirmation,
-  describeSavings,
+  describeEnds,
+  describeSizes,
   previewWords,
   SectionPicker,
 } from "./section-picker.js";
@@ -885,9 +887,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return staticComponent(
       marker
         ? [
-            `Compacted a section: ${describeSavings(marker)}`,
-            `  From: "${marker.from}"`,
-            `  To:   "${marker.to}"`,
+            `Compacted a section: ${describeSizes(marker)}`,
+            ...describeEnds(marker.from, marker.to).map((line) => `  ${line}`),
           ]
         : [],
     );
@@ -2805,9 +2806,14 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const summary = await runSectionSummary(rows, range, instructions, ctx);
     if (!summary) return;
 
+    const from = rows[range.first].text;
+    const to = range.first === range.end ? undefined : rows[range.end].text;
+    const entryIds = getReplacedEntryIds(rows, range);
+    const sessionIsSaved = Boolean(ctx.sessionManager.getSessionFile());
     let { text } = summary;
     for (;;) {
-      const size = measureSection(rows, range, text);
+      const replacement = buildReplacementText(text, entryIds, sessionIsSaved);
+      const size = measureSection(rows, range, replacement);
       if (size.after >= size.before) {
         notify(
           ctx,
@@ -2820,11 +2826,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       const view = "View or edit the summary";
       const choice = await ctx.ui.select(
         buildSectionConfirmation(
-          {
-            from: rows[range.first].text,
-            to: rows[range.end].text,
-            hasReplies: range.last > range.end,
-          },
+          { description: range.description, from, to },
           size,
           summary.openPoints,
         ),
@@ -2836,7 +2838,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       }
       if (choice !== yes) return;
 
-      const entryIds = getReplacedEntryIds(rows, range);
       const current = new Set(
         readSectionRows(ctx).rows.flatMap((row) => row.replaceableEntryIds),
       );
@@ -2855,11 +2856,11 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         editor,
         {
           ...size,
-          from: previewWords(rows[range.first].text),
-          to: previewWords(rows[range.end].text),
+          from: previewWords(from),
+          to: to === undefined ? undefined : previewWords(to),
           entryIds,
         },
-        text,
+        replacement,
       );
       const { cancelled } = await ctx.navigateTree(markerId);
       if (cancelled) {

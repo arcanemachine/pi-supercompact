@@ -208,16 +208,60 @@ describe("section command", () => {
     );
   });
 
-  it("asks once, with both messages and the savings", async () => {
+  it("asks once, with the message and the sizes", async () => {
     const harness = createHarness();
 
     await harness.run();
 
     expect(harness.ctx.ui.select).toHaveBeenCalledOnce();
     const [title] = harness.ctx.ui.select.mock.calls[0];
+    expect(title).toContain('"second request"');
+    expect(title).toMatch(/~\d+ → ~\d+ tokens/);
+  });
+
+  it("quotes both ends of a longer section, also when their texts are the same", async () => {
+    const harness = createHarness({ keys: [HOME, ENTER, DOWN, ENTER] });
+    const [first] = harness.session.getEntries();
+    harness.session.appendContextEdit(first.id, { content: "second request" });
+
+    await harness.run();
+
+    const [title] = harness.ctx.ui.select.mock.calls[0];
     expect(title).toContain('From: "second request"');
-    expect(title).toContain('To:   "second request" and its replies');
-    expect(title).toMatch(/saves ~\d+/);
+    expect(title).toContain('To:   "second request"');
+  });
+
+  it.each([
+    ["one end for a single message", [HOME, DOWN, ENTER, ENTER], undefined],
+    ["both ends otherwise", [HOME, DOWN, ENTER, DOWN, ENTER], "third request"],
+  ])("records %s", async (_name, keys, to) => {
+    const harness = createHarness({ keys });
+
+    await harness.run();
+
+    const marker = harness.session.getLeafEntry() as any;
+    expect(marker.data.from).toBe("second request");
+    expect(marker.data.to).toBe(to);
+  });
+
+  it("tells the agent where the originals are in a saved session", async () => {
+    const harness = createHarness();
+    const originals = harness.session.getBranch().slice(2, 4);
+    vi.spyOn(harness.session, "getSessionFile").mockReturnValue("/x.jsonl");
+
+    await harness.run();
+
+    const context = harness.readContext();
+    expect(context).toContain("$PI_SESSION_FILE");
+    for (const { id } of originals) expect(context).toContain(id);
+  });
+
+  it("does not mention a session file when there is none", async () => {
+    const harness = createHarness();
+
+    await harness.run();
+
+    expect(harness.readContext()).not.toContain("$PI_SESSION_FILE");
   });
 
   it("uses the summary as the user edited it", async () => {

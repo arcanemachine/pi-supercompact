@@ -109,13 +109,13 @@ If user input is required, the agent asks and waits. The one-off authorization r
 
 `section` replaces only a part of the conversation with a summary. Everything before and after it stays word for word, and nothing runs afterwards. Only you can start it: agents have no tool for it.
 
-1. Pick the first message of the section, then the last one. The replies to the last message are included. For everything up to now, pick the last message in the list; for everything up to a point, start with the first.
+1. Mark a message with `Enter`, then move up or down to the other end of the section and press `Enter` again. To compact one message and the agent's response, don't move. `Home` and `End` take in everything before or after. The agent's responses to the selected messages are included, unless you list its messages to pick them one by one.
 2. One side conversation writes the summary, and another checks it against the original messages. They settle the checker's points in at most three checks.
-3. Confirm. You see the section's first and last message and the savings, and can read or edit the summary first. If the two did not agree, you also see what is still disputed.
+3. Confirm. You see the section's first and last message and its size before and after, and can read or edit the summary first. If the two did not agree, you also see what is still disputed.
 
-The list shows how full the context was at each message, and from the first pick on, how large the section would be. `Tab` also lists the agent's messages, to start or stop within a long run; each then counts by itself. Token counts are estimates (characters / 4).
+The list first shows how full the context was at each message. Once one is marked, it shows how large the section would be if it ended at each of the others. `Tab` also lists the agent's messages, to start or stop within a long run; each then counts by itself. Token counts are estimates (characters / 4).
 
-The original messages stay in the session and on screen, and only the model stops seeing them. To get them back, use `/tree` to go to a point before the compaction. Commands you ran with `!`, branch summaries, and an earlier compaction summary are not replaced.
+The original messages stay in the session and on screen, and only the model stops seeing them. In saved sessions, the summary tells the agent where to look them up if a detail is missing. To get them back, use `/tree` to go to a point before the compaction. Commands you ran with `!`, branch summaries, and an earlier compaction summary are not replaced.
 
 Both side conversations use the session's model and its prompt cache, cannot run tools, and leave only their token usage in the session. If a turn starts while they work, or the conversation changes before you confirm, nothing is replaced. The next request after a section compaction is cached only up to the section, so small sections are rarely worth it.
 

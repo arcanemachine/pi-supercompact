@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.0
+
+- Pick a section in either direction: mark a message, then move up or down to the other end. The title says how many messages are selected, and whether the agent's responses are included.
+- Tell the agent where to find the original messages of a compacted section in a saved session.
+
 ## 0.9.0 - 2026-12-30
 
 - Add `/supercompact section` to compact only a part of the conversation. Pick the first and last message from a list with token counts; one side conversation writes the summary and another checks it against the original messages before you confirm.

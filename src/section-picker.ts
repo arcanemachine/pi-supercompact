@@ -40,23 +40,29 @@ export function previewWords(text: string): string {
     : text;
 }
 
-export function describeSavings({ before, after }: SectionSize): string {
-  return `~${formatTokens(before)} → ~${formatTokens(after)} tokens (saves ~${formatTokens(before - after)})`;
+export function describeSizes({ before, after }: SectionSize): string {
+  return `~${formatTokens(before)} → ~${formatTokens(after)} tokens`;
+}
+
+/** One line for a single message, which has no `to`. */
+export function describeEnds(from: string, to: string | undefined): string[] {
+  return to === undefined
+    ? [`"${previewWords(from)}"`]
+    : [`From: "${previewWords(from)}"`, `To:   "${previewWords(to)}"`];
 }
 
 export function buildSectionConfirmation(
-  { from, to, hasReplies }: { from: string; to: string; hasReplies: boolean },
+  section: { description: string; from: string; to?: string },
   size: SectionSize,
   openPoints?: string,
 ): string {
   const lines = openPoints?.split("\n") ?? [];
   return [
-    "Compact this section?",
+    `Compact ${section.description}?`,
     "",
-    `From: "${previewWords(from)}"`,
-    `To:   "${previewWords(to)}"${hasReplies ? " and its replies" : ""}`,
+    ...describeEnds(section.from, section.to),
     "",
-    describeSavings(size),
+    describeSizes(size),
     ...(lines.length > 0
       ? [
           "",
@@ -69,10 +75,13 @@ export function buildSectionConfirmation(
   ].join("\n");
 }
 
-/** A flat list of the conversation, to pick the first and then the last message. */
+/**
+ * A flat list of the conversation. The user marks a message, then moves up or
+ * down from it to choose the other end.
+ */
 export class SectionPicker implements Component {
   private showsAgentMessages = false;
-  private first: number | undefined;
+  private marked: number | undefined;
   /** A row index, not a position in the list. */
   private cursor: number;
   /** How full the context is at the start of each row. */
@@ -97,32 +106,40 @@ export class SectionPicker implements Component {
 
   private getListedRows(): number[] {
     return this.source.rows.flatMap((row, index) =>
-      row.role === "user" || this.showsAgentMessages || index === this.first
+      row.role === "user" || this.showsAgentMessages || index === this.marked
         ? [index]
         : [],
     );
   }
 
   private getPickTo(row: number): SectionPick {
+    const listed = this.getListedRows();
+    const other = this.marked ?? row;
+    const first = Math.min(row, other);
+    const end = Math.max(row, other);
+    const last = getLastRowOfPick(end, listed, this.source.rows.length);
+    const count = listed.filter((item) => item >= first && item <= end).length;
+    // Rows that are not listed are the agent's.
+    const responses = last - first + 1 > count ? " + agent responses" : "";
+    const isWhole = first === 0 && last === this.source.rows.length - 1;
     return {
-      end: row,
-      first: this.first ?? row,
-      last: getLastRowOfPick(
-        row,
-        this.getListedRows(),
-        this.source.rows.length,
-      ),
+      first,
+      end,
+      last,
+      description:
+        count === 1
+          ? `1 message${responses}`
+          : isWhole
+            ? "all messages"
+            : `${count} messages${responses}`,
     };
   }
 
   private moveCursor(steps: number): void {
-    const choices = this.getListedRows().filter(
-      (row) => row >= (this.first ?? 0),
-    );
-    const position = choices.indexOf(this.cursor) + steps;
+    const listed = this.getListedRows();
+    const position = listed.indexOf(this.cursor) + steps;
     this.cursor =
-      choices[Math.max(0, Math.min(choices.length - 1, position))] ??
-      this.cursor;
+      listed[Math.max(0, Math.min(listed.length - 1, position))] ?? this.cursor;
   }
 
   private toggleAgentMessages(): void {
@@ -140,21 +157,19 @@ export class SectionPicker implements Component {
   handleInput(data: string): void {
     const { keybindings } = this;
     if (keybindings.matches(data, "tui.select.cancel")) {
-      if (this.first === undefined) {
+      if (this.marked === undefined) {
         this.done(undefined);
         return;
       }
-      this.cursor = this.first;
-      this.first = undefined;
-      if (!this.getListedRows().includes(this.cursor)) {
-        this.showsAgentMessages = true;
-      }
+      this.cursor = this.marked;
+      this.showsAgentMessages ||= this.source.rows[this.marked].role !== "user";
+      this.marked = undefined;
     } else if (keybindings.matches(data, "tui.select.confirm")) {
-      if (this.first !== undefined) {
+      if (this.marked !== undefined) {
         this.done(this.getPickTo(this.cursor));
         return;
       }
-      this.first = this.cursor;
+      this.marked = this.cursor;
     } else if (keybindings.matches(data, "tui.select.up")) {
       this.moveCursor(-1);
     } else if (keybindings.matches(data, "tui.select.down")) {
@@ -181,21 +196,29 @@ export class SectionPicker implements Component {
   }
 
   private getTokenLabel(row: number): string {
-    if (this.first === undefined) return formatTokens(this.tokensAtRow[row]);
-    if (row < this.first) return "";
-    return formatTokens(sumTokens(this.source.rows, this.getPickTo(row)));
+    return formatTokens(
+      this.marked === undefined
+        ? this.tokensAtRow[row]
+        : sumTokens(this.source.rows, this.getPickTo(row)),
+    );
   }
 
   private getSectionLine(row: number): string {
-    const { first, cursor } = this;
-    if (first === undefined || row < first || row > cursor) return " ";
-    if (first === cursor) return "─";
+    if (this.marked === undefined) return " ";
+    const { first, end } = this.getPickTo(this.cursor);
+    if (row < first || row > end) return " ";
+    if (first === end) return "─";
     if (row === first) return "┌";
-    return row === cursor ? "└" : "│";
+    return row === end ? "└" : "│";
+  }
+
+  private getPointer(row: number): string {
+    if (row === this.cursor) return ">";
+    return row === this.marked ? "•" : " ";
   }
 
   render(width: number): string[] {
-    const { theme, first, cursor } = this;
+    const { theme, marked, cursor } = this;
     const listed = this.getListedRows();
     const labels = new Map(listed.map((row) => [row, this.getTokenLabel(row)]));
     const labelWidth = Math.max(...[...labels.values()].map(visibleWidth), 1);
@@ -210,7 +233,6 @@ export class SectionPicker implements Component {
       const { role, text } = this.source.rows[row];
       const label = labels.get(row) ?? "";
       const padding = " ".repeat(labelWidth - visibleWidth(label));
-      const pointer = row === cursor ? ">" : " ";
       // Tell the roles apart only when both are listed.
       const who = !this.showsAgentMessages
         ? ""
@@ -218,16 +240,17 @@ export class SectionPicker implements Component {
           ? "you    "
           : "agent  ";
       const line = truncateToWidth(
-        ` ${this.getSectionLine(row)}${pointer} ${padding}${label}  ${who}${text}`,
+        ` ${this.getSectionLine(row)}${this.getPointer(row)} ${padding}${label}  ${who}${text}`,
         width,
         "…",
       );
       if (row === cursor) return theme.fg("accent", line);
-      const outside = first !== undefined && (row < first || row > cursor);
+      const outside = marked !== undefined && this.getSectionLine(row) === " ";
       return theme.fg(outside || role === "assistant" ? "muted" : "text", line);
     });
 
-    const cancel = first === undefined ? "cancel" : "back";
+    const [confirm, cancel] =
+      marked === undefined ? ["mark", "cancel"] : ["summarize", "back"];
     const agentMessages = this.showsAgentMessages ? "hide" : "show";
     const border = theme.fg("border", "─".repeat(Math.max(0, width)));
     return [
@@ -235,7 +258,11 @@ export class SectionPicker implements Component {
       truncateToWidth(
         theme.fg(
           "accent",
-          theme.bold(first === undefined ? " Compact from:" : " Compact to:"),
+          theme.bold(
+            marked === undefined
+              ? " Compact a section: pick one end"
+              : ` Compact ${this.getPickTo(cursor).description}`,
+          ),
         ),
         width,
       ),
@@ -249,7 +276,7 @@ export class SectionPicker implements Component {
       truncateToWidth(
         theme.fg(
           "dim",
-          ` Enter select · Tab ${agentMessages} agent messages · Esc ${cancel}`,
+          ` Enter ${confirm} · Tab ${agentMessages} agent messages · Esc ${cancel}`,
         ),
         width,
       ),
