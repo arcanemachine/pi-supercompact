@@ -111,8 +111,10 @@ If user input is required, the agent asks and waits. The one-off authorization r
 
 1. Mark a message with `Enter`, then move up or down to the other end of the section and press `Enter` again. To compact one message and the agent's response, don't move. `Home` and `End` take in everything before or after. The agent's responses to the selected messages are included, unless you list its messages to pick them one by one.
 2. One side conversation writes the summary, and another checks it against the original messages. They settle the checker's points in at most three checks.
-   You can keep working meanwhile: the status shows how far they are, and `/supercompact abort` cancels them.
-3. When the status says that the section is ready, run `/supercompact section` again to confirm. You see the section's first and last message and its size before and after, and can read or edit the summary first. If the two did not agree, you also see what is still disputed. `Escape` keeps the summary for later.
+   You can keep working meanwhile: a line above the input shows how far they are, and `/supercompact abort` cancels them.
+3. When they agree, the summary replaces the section. If the agent is responding, that waits until it has finished.
+
+If they do not agree, nothing is replaced yet. Run `/supercompact section` again to see what is still disputed, together with the section's first and last message and its size before and after. You can then apply the summary, read or edit it first, or discard it. `Escape` keeps it for later. To decide about every summary this way, set [`reviewSections`](#configuration) to `true`.
 
 Afterwards, a `[section compacted]` row shows the result. `Ctrl+O` opens the summary.
 
@@ -120,7 +122,7 @@ The list first shows how full the context was at each message. Once one is marke
 
 The original messages stay in the session and on screen, and only the model stops seeing them. In saved sessions, the summary tells the agent where to look them up if a detail is missing. To get them back, use `/tree` to go to a point before the compaction. Commands you ran with `!`, branch summaries, and an earlier compaction summary are not replaced.
 
-Both side conversations use the session's model and its prompt cache, cannot run tools, and leave only their token usage in the session. They see the conversation as it was when you picked the section. What you add later stays as it is. If the section itself is gone when you confirm, for example after `/tree` or a full compaction, nothing is replaced and you can copy the summary. A summary that you have not applied is lost when the session ends or on `/reload`. The next request after a section compaction is cached only up to the section, so small sections are rarely worth it.
+Both side conversations use the session's model and its prompt cache, cannot run tools, and leave only their token usage in the session. They see the conversation as it was when you picked the section. What you add later stays as it is. If the section itself is gone by then, for example after `/tree` or a full compaction, nothing is replaced. A summary that is not applied yet is lost when the session ends or on `/reload`. If `/tree` is open while a section is replaced, it still shows the conversation as it was: choosing your old position goes back to before the compaction. The next request after a section compaction is cached only up to the section, so small sections are rarely worth it.
 
 ### Allow one agent-driven request
 
@@ -140,7 +142,7 @@ If effective configured or live-session permission already allows requests witho
 /supercompact abort
 ```
 
-`abort` cancels pending preparation, an armed one-shot grant, an open confirmation, or queued or active canonical-summary work before native compaction begins. It also cancels a section compaction that is being summarized or waits for your confirmation, without stopping the agent's turn for it. It preserves configured and persistent live-session permission and does not change either tool schema. Calling it with no abortable workflow or one-shot grant reports `No supercompaction is active.` as an error.
+`abort` cancels pending preparation, an armed one-shot grant, an open confirmation, or queued or active canonical-summary work before native compaction begins. It also cancels a section compaction that is not applied yet, without stopping the agent's turn for it. It preserves configured and persistent live-session permission and does not change either tool schema. Calling it with no abortable workflow or one-shot grant reports `No supercompaction is active.` as an error.
 
 Pi does not expose native compaction cancellation to extensions. Once native compaction begins, press Escape in the TUI or use the host's native cancellation mechanism when available.
 
@@ -171,7 +173,8 @@ Persistent request permission, optional confirmation, and automatic supercompact
       "enabled": true,
       "prepareAtPercent": 80,
       "forceAtPercent": 90
-    }
+    },
+    "reviewSections": false
   }
 }
 ```
@@ -185,6 +188,7 @@ settings are ignored for untrusted projects.
 - `agentRequestsRequireConfirmation` defaults to `false`. Set it to `true` to opt configured agent-driven requests into the final TUI or RPC confirmation dialog. It does not grant permission by itself.
 - `requireConfirmation` is no longer recognized or used.
 - `automatic` is optional. It enables automatic supercompact only when `enabled` is `true`. `prepareAtPercent` and `forceAtPercent` default to 80 and 90 when omitted. They must be finite percentages above 0 and below 100, with `prepareAtPercent` below `forceAtPercent`.
+- `reviewSections` defaults to `false`. Set it to `true` to confirm each summary of `/supercompact section` before it replaces anything.
 
 For one Pi process, `--supercompact-auto` enables automatic supercompact and `--no-supercompact-auto` disables it. If both are supplied, the negative flag wins. Live `/supercompact auto-enable` or `/supercompact auto-disable` settings override flags; flags override trusted project or global configuration. These controls affect automatic triggering only, not the extension's tools or manual `/supercompact` commands.
 

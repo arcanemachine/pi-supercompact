@@ -12,6 +12,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   Box,
+  Loader,
   Markdown,
   Spacer,
   Text,
@@ -56,7 +57,7 @@ const DECISION_TOOL_NAME = "record_supercompact_decision";
 const AGENT_TOOL_NAME = "supercompact";
 const SETTINGS_FILE_NAME = "settings.json";
 const STATUS_KEY = "pi-supercompact";
-const SECTION_STATUS_KEY = "pi-supercompact:section";
+const SECTION_WIDGET_KEY = "pi-supercompact:section";
 const CLAUDE_BRIDGE_PROVIDER = "claude-bridge";
 const SECTION_NEEDS_IDLE =
   "Wait for the agent to finish before compacting a section.";
@@ -218,12 +219,15 @@ interface AutomaticPolicy {
 interface ConfiguredPolicy {
   permission: ConfiguredPermission;
   automatic: AutomaticPolicy;
+  /** Ask before a section is replaced. */
+  reviewSections: boolean;
 }
 
 interface RawConfiguredPolicy {
   allowed?: boolean;
   agentRequestsRequireConfirmation?: boolean;
   automatic?: Partial<AutomaticPolicy>;
+  reviewSections?: boolean;
 }
 
 type ConfigReadResult =
@@ -284,6 +288,7 @@ function readAgentRequestConfig(
     "agentRequestsAllowed",
     "agentRequestsRequireConfirmation",
     "automatic",
+    "reviewSections",
   ];
   if (!recognizedProperties.some((property) => property in namespace)) {
     return { kind: "absent" };
@@ -292,6 +297,7 @@ function readAgentRequestConfig(
   for (const property of [
     "agentRequestsAllowed",
     "agentRequestsRequireConfirmation",
+    "reviewSections",
   ]) {
     if (property in namespace && typeof namespace[property] !== "boolean") {
       return {
@@ -342,6 +348,9 @@ function readAgentRequestConfig(
               namespace.agentRequestsRequireConfirmation,
           }
         : {}),
+      ...(typeof namespace.reviewSections === "boolean"
+        ? { reviewSections: namespace.reviewSections }
+        : {}),
       ...(isRecord(automatic)
         ? {
             automatic: {
@@ -361,7 +370,8 @@ function readAgentRequestConfig(
   };
 }
 
-function defaultConfiguredPolicy(): ConfiguredPolicy {
+/** For settings that cannot be used: allow nothing that the user may have ruled out. */
+function strictConfiguredPolicy(): ConfiguredPolicy {
   return {
     permission: "denied",
     automatic: {
@@ -369,6 +379,7 @@ function defaultConfiguredPolicy(): ConfiguredPolicy {
       prepareAtPercent: DEFAULT_PREPARE_AT_PERCENT,
       forceAtPercent: DEFAULT_FORCE_AT_PERCENT,
     },
+    reviewSections: true,
   };
 }
 
@@ -416,6 +427,7 @@ function policyFromConfig(
           : "allowed-noconfirm"
         : "denied",
     automatic,
+    reviewSections: config.reviewSections ?? false,
   };
 }
 
@@ -429,14 +441,14 @@ export function resolveConfiguredPolicy(
     ? readAgentRequestConfig(projectSettings, "trusted project settings")
     : { kind: "absent" as const };
   if (global.kind === "invalid" || project.kind === "invalid") {
-    return defaultConfiguredPolicy();
+    return strictConfiguredPolicy();
   }
 
   const merged = mergeConfiguredPolicy(
     global.kind === "valid" ? global.config : {},
     project.kind === "valid" ? project.config : {},
   );
-  return policyFromConfig(merged) ?? defaultConfiguredPolicy();
+  return policyFromConfig(merged) ?? strictConfiguredPolicy();
 }
 
 function noConfirmAuthorizationLabel(
@@ -542,11 +554,15 @@ function staticComponent(lines: string[]) {
 
 /** A picked section, from the pick until it is applied or dropped. */
 interface SectionJob {
+  /** `review` waits for the user, and `waiting` for the agent to finish. */
+  state: "summarizing" | "review" | "waiting" | "applying";
+  /** Only the context of a command can apply it. */
+  ctx: ExtensionCommandContext;
   source: SectionRows;
   pick: SectionPick;
   entryIds: string[];
   controller: AbortController;
-  /** Absent while the side conversations work. */
+  /** Absent while `summarizing`. */
   summary?: SectionSummary;
 }
 
@@ -956,6 +972,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   let confirmationAbortController: AbortController | undefined;
   let confirmationRevoked = false;
   let sectionJob: SectionJob | undefined;
+  let reviewSections = false;
   let replacedSystemPrompt: ContextMessage | undefined;
   const abortedConfirmationIds = new Set<string>();
   const activeDecisionToolCallIds = new Set<string>();
@@ -1007,7 +1024,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     forceThresholdAttempted = false;
   };
 
+  /** Runs after every change of a supercompaction's state. */
   const updateStatus = (ctx: ExtensionContext): void => {
+    // It may have ended without another turn.
+    applyWaitingSection();
     if (!ctx.hasUI) return;
     const status =
       confirmationId && !confirmationRevoked
@@ -1114,7 +1134,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         `Ignoring invalid supercompact config: unable to load settings (${message})`,
         "warning",
       );
-      return defaultConfiguredPolicy();
+      return strictConfiguredPolicy();
     }
     const settingsErrors = manager.drainErrors();
     if (settingsErrors.length > 0) {
@@ -1133,7 +1153,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
           "warning",
         );
       }
-      return defaultConfiguredPolicy();
+      return strictConfiguredPolicy();
     }
 
     const globalSettings = manager.getGlobalSettings();
@@ -1167,7 +1187,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
 
     if (globalResult.kind === "invalid" || projectResult.kind === "invalid") {
-      return defaultConfiguredPolicy();
+      return strictConfiguredPolicy();
     }
 
     const merged = mergeConfiguredPolicy(
@@ -1185,7 +1205,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         `Ignoring invalid supercompact config at ${path}: ${INVALID_THRESHOLDS_MESSAGE}`,
         "warning",
       );
-      return defaultConfiguredPolicy();
+      return strictConfiguredPolicy();
     }
     return policy;
   };
@@ -1194,6 +1214,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const policy = loadConfiguredPolicy(ctx);
     configuredPermission = policy.permission;
     configuredAutomatic = policy.automatic;
+    reviewSections = policy.reviewSections;
   };
 
   const clearDecisionState = (ctx?: ExtensionContext): void => {
@@ -2303,6 +2324,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_settled", (_event, ctx) => {
+    applyWaitingSection();
     if (!request) return;
 
     if (request.phase === "decision-ready") {
@@ -2696,21 +2718,42 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     if (shouldAbortAgentTurn) ctx.abort();
   };
 
-  const setSectionStatus = (
-    ctx: ExtensionContext,
-    status: string | undefined,
-  ): void => {
-    if (ctx.hasUI) {
-      ctx.ui.setStatus(SECTION_STATUS_KEY, status && `${status} 🗜️ `);
-    }
+  const showSectionProgress = (ctx: ExtensionContext, step: string): void => {
+    ctx.ui.setWidget(SECTION_WIDGET_KEY, (tui, theme) => {
+      const loader = new Loader(
+        tui,
+        (text) => theme.fg("accent", text),
+        (text) => theme.fg("muted", text),
+        `Compacting section: ${step}… (/supercompact abort to cancel)`,
+      );
+      return {
+        // Pi already puts an empty line above a widget.
+        render: (width) => loader.render(width).slice(1),
+        invalidate: () => loader.invalidate(),
+        dispose: () => loader.stop(),
+      };
+    });
   };
 
   const dropSectionJob = (ctx: ExtensionContext, reason?: Error): boolean => {
     if (!sectionJob) return false;
     sectionJob.controller.abort(reason);
     sectionJob = undefined;
-    setSectionStatus(ctx, undefined);
+    ctx.ui.setWidget(SECTION_WIDGET_KEY, undefined);
     return true;
+  };
+
+  /** Leave the decision to the user, who runs the command again for it. */
+  const askForReview = (
+    job: SectionJob,
+    message: string,
+    type?: "error",
+  ): void => {
+    job.state = "review";
+    job.ctx.ui.setWidget(SECTION_WIDGET_KEY, [
+      "Section ready: run /supercompact section to check and apply it",
+    ]);
+    notify(job.ctx, message, type);
   };
 
   const readSectionRows = (ctx: ExtensionContext): SectionRows => {
@@ -2797,6 +2840,94 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     };
   };
 
+  const supercompactionIsActive = (): boolean =>
+    Boolean(
+      request ||
+      confirmationId ||
+      (preparationGrant && !preparationGrant.consumed),
+    );
+
+  /** Apply the summary now, or once the agent has finished. */
+  const applySection = async (
+    job: SectionJob,
+    summary: SectionSummary,
+  ): Promise<void> => {
+    const { ctx, pick, entryIds } = job;
+    const { rows } = job.source;
+    const wait = () => {
+      job.state = "waiting";
+      showSectionProgress(ctx, "waiting for the agent to finish");
+    };
+    if (!ctx.isIdle() || supercompactionIsActive()) {
+      wait();
+      return;
+    }
+
+    const editor = getSectionEditor(ctx.sessionManager);
+    const current = new Set(
+      readSectionRows(ctx).rows.flatMap((row) => row.replaceableEntryIds),
+    );
+    if (!editor || !entryIds.every((id) => current.has(id))) {
+      dropSectionJob(ctx);
+      notify(
+        ctx,
+        "The section was not compacted: it has changed or is gone.",
+        "warning",
+      );
+      return;
+    }
+
+    job.state = "applying";
+    let problem: string | undefined;
+    try {
+      const { replacement, size } = measureJob(job, summary.text, ctx);
+      const markerId = prepareSectionEdits(
+        editor,
+        {
+          ...size,
+          from: previewWords(rows[pick.first].text),
+          to:
+            pick.first === pick.end
+              ? undefined
+              : previewWords(rows[pick.end].text),
+          entryIds,
+          summary: summary.text,
+        },
+        replacement,
+      );
+      const { cancelled } = await ctx.navigateTree(markerId);
+      if (cancelled) problem = "another extension prevented it.";
+    } catch (error) {
+      problem = error instanceof Error ? error.message : String(error);
+    }
+    if (sectionJob !== job) return;
+    if (!problem) {
+      dropSectionJob(ctx);
+      // Takes the place of Pi's "Navigated to selected point".
+      notify(ctx, "Section compacted. The agent now sees the summary.");
+    } else if (!ctx.isIdle()) {
+      // A turn started at the same moment.
+      wait();
+    } else {
+      askForReview(
+        job,
+        `The section was not compacted: ${problem} The summary is kept.`,
+        "error",
+      );
+    }
+  };
+
+  const applyWaitingSection = (): void => {
+    const job = sectionJob;
+    if (job?.state !== "waiting") return;
+    // Whatever calls this comes first, and so does Pi's own work after a turn.
+    setTimeout(() => {
+      if (sectionJob === job && job.state === "waiting" && job.summary) {
+        void applySection(job, job.summary);
+      }
+    });
+  };
+
   /**
    * The conversation can go on meanwhile. Once the job was dropped, the session
    * may be gone too, so nothing here may use `ctx` or `pi` then.
@@ -2804,9 +2935,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   const summarizeInBackground = async (
     job: SectionJob,
     instructions: string,
-    ctx: ExtensionContext,
   ): Promise<void> => {
-    const { pick, controller } = job;
+    const { pick, controller, ctx } = job;
     const { rows } = job.source;
     let side: ReturnType<typeof openSideConversations> | undefined;
     try {
@@ -2822,10 +2952,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         side.ask,
         (step) => {
           if (sectionJob !== job) return;
-          setSectionStatus(
-            ctx,
-            `Section: ${step[0].toLowerCase()}${step.slice(1)}`,
-          );
+          showSectionProgress(ctx, `${step[0].toLowerCase()}${step.slice(1)}`);
         },
       );
       if (sectionJob !== job) return;
@@ -2836,11 +2963,16 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         return;
       }
       job.summary = summary;
-      setSectionStatus(ctx, "Section ready: /supercompact section");
-      notify(
-        ctx,
-        "The section summary is ready. Run /supercompact section to check and apply it.",
-      );
+      if (summary.openPoints) {
+        askForReview(
+          job,
+          "The section is not compacted yet: the writer and the checker did not agree on the summary.",
+        );
+      } else if (reviewSections) {
+        askForReview(job, "The section summary is ready.");
+      } else {
+        await applySection(job, summary);
+      }
     } catch (error) {
       if (sectionJob !== job) return;
       dropSectionJob(ctx);
@@ -2853,13 +2985,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       side?.close();
     }
   };
-
-  const supercompactionIsActive = (): boolean =>
-    Boolean(
-      request ||
-      confirmationId ||
-      (preparationGrant && !preparationGrant.consumed),
-    );
 
   const pickSection = async (
     instructions: string,
@@ -2894,31 +3019,34 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
 
     sectionJob = {
+      state: "summarizing",
+      ctx,
       source,
       pick,
       entryIds: getReplacedEntryIds(source.rows, pick),
       controller: new AbortController(),
     };
-    void summarizeInBackground(sectionJob, instructions, ctx);
+    void summarizeInBackground(sectionJob, instructions);
   };
 
   const confirmSection = async (
     job: SectionJob,
     summary: SectionSummary,
-    ctx: ExtensionCommandContext,
   ): Promise<void> => {
-    const { pick, entryIds } = job;
+    const { ctx, pick } = job;
     const { rows } = job.source;
-    const from = rows[pick.first].text;
-    const to = pick.first === pick.end ? undefined : rows[pick.end].text;
     const yes = "Yes";
     const view = "View or edit the summary";
     const discard = "Discard the summary";
     for (;;) {
-      const { replacement, size, problem } = measureJob(job, summary.text, ctx);
+      const { size, problem } = measureJob(job, summary.text, ctx);
       const choice = await ctx.ui.select(
         buildSectionConfirmation(
-          { description: pick.description, from, to },
+          {
+            description: pick.description,
+            from: rows[pick.first].text,
+            to: pick.first === pick.end ? undefined : rows[pick.end].text,
+          },
           size,
           summary.openPoints,
         ),
@@ -2934,57 +3062,11 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       if (choice === discard) {
         dropSectionJob(ctx);
         notify(ctx, "The section summary was discarded.");
-        return;
-      }
-      if (choice !== yes) return;
-      if (problem) {
+      } else if (choice === yes && problem) {
         notify(ctx, `The section was not compacted: ${problem}.`, "warning");
-        return;
+      } else if (choice === yes) {
+        await applySection(job, summary);
       }
-      if (!ctx.isIdle() || supercompactionIsActive()) {
-        notify(
-          ctx,
-          "Wait for the agent to finish, then run /supercompact section again. The summary is kept.",
-          "warning",
-        );
-        return;
-      }
-
-      const editor = getSectionEditor(ctx.sessionManager);
-      const current = new Set(
-        readSectionRows(ctx).rows.flatMap((row) => row.replaceableEntryIds),
-      );
-      if (!editor || !entryIds.every((id) => current.has(id))) {
-        dropSectionJob(ctx);
-        await ctx.ui.editor(
-          "Not compacted: the section has changed or is gone. The summary, to copy:",
-          summary.text,
-        );
-        return;
-      }
-      const markerId = prepareSectionEdits(
-        editor,
-        {
-          ...size,
-          from: previewWords(from),
-          to: to === undefined ? undefined : previewWords(to),
-          entryIds,
-          summary: summary.text,
-        },
-        replacement,
-      );
-      const { cancelled } = await ctx.navigateTree(markerId);
-      if (cancelled) {
-        notify(
-          ctx,
-          "The section was not compacted: another extension prevented it. The summary is kept.",
-          "error",
-        );
-        return;
-      }
-      dropSectionJob(ctx);
-      // Takes the place of Pi's "Navigated to selected point".
-      notify(ctx, "Section compacted. The agent now sees the summary.");
       return;
     }
   };
@@ -2997,12 +3079,14 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       notify(ctx, "Section compaction needs Pi's terminal interface.", "error");
     } else if (!sectionJob) {
       await pickSection(instructions, ctx);
-    } else if (sectionJob.summary) {
-      await confirmSection(sectionJob, sectionJob.summary, ctx);
+    } else if (sectionJob.state === "review" && sectionJob.summary) {
+      await confirmSection(sectionJob, sectionJob.summary);
     } else {
       notify(
         ctx,
-        "A section is still being summarized. To cancel it, run /supercompact abort.",
+        sectionJob.state === "summarizing"
+          ? "A section is still being summarized. To cancel it, run /supercompact abort."
+          : "The summary is applied when the agent finishes. To cancel it, run /supercompact abort.",
       );
     }
   };

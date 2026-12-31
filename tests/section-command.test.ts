@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Loader } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import extension from "../src/index.js";
 import { SectionPicker } from "../src/section-picker.js";
@@ -30,6 +31,11 @@ const KEYS: Record<string, string> = {
 };
 const WRITTEN = "<summary>\nthe secret is 80417\n</summary>";
 const AGREED = "All values: right.\n\nAgreed";
+const OBJECTED = "The cause: missing.\n\nNot agreed";
+/** The writer and the checker use up their rounds. */
+const NEVER_AGREED = [1, 2, 3].flatMap(() => [WRITTEN, OBJECTED]);
+const REVIEW = { "pi-supercompact": { reviewSections: true } };
+const APPLIED = "Section compacted. The agent now sees the summary.";
 
 const USAGE = {
   input: 1,
@@ -53,6 +59,8 @@ function assistant(text: string) {
   };
 }
 
+let disposeWidget = () => {};
+
 /** A session with three requests, and the extension with a user at the keyboard. */
 function createHarness(
   options: {
@@ -69,6 +77,7 @@ function createHarness(
     }) => void | Promise<void>;
     provider?: string;
     contextTokens?: number | null;
+    settings?: Record<string, unknown>;
     navigationCancelled?: boolean;
   } = {},
 ) {
@@ -85,6 +94,8 @@ function createHarness(
   const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
   let command: any;
   let renderMarker: any;
+  let widget: any;
+  disposeWidget = () => widget?.dispose?.();
   const appendUsage = vi.fn();
   extension({
     on: (name: string, handler: any) =>
@@ -99,9 +110,15 @@ function createHarness(
     registerMarkdownTransformer: () => {},
     getFlag: () => undefined,
     getThinkingLevel: () => "off",
+    sendMessage: () => {},
+    appendEntry: () => {},
+    getActiveTools: () => ["supercompact", "record_supercompact_decision"],
     appendUsage,
   } as unknown as ExtensionAPI);
 
+  vi.mocked(SettingsManager.create).mockImplementation(() =>
+    SettingsManager.inMemory(options.settings as any),
+  );
   const emit = (name: string, event: any = {}) =>
     (handlers.get(name) ?? []).map((handler) => handler(event, ctx));
   const replies = [...(options.replies ?? [WRITTEN, AGREED])];
@@ -135,6 +152,16 @@ function createHarness(
     ui: {
       notify: vi.fn(),
       setStatus: vi.fn(),
+      setWidget: vi.fn((_key: string, content: any) => {
+        widget?.dispose?.();
+        widget =
+          typeof content === "function"
+            ? content(
+                { requestRender: () => {} },
+                { fg: (_: string, t: string) => t },
+              )
+            : content && { render: () => content };
+      }),
       setWorkingMessage: vi.fn(),
       select: vi.fn(async (..._args: any[]) => choices.shift()),
       editor: vi.fn(async (_title: string, text: string) => text),
@@ -165,6 +192,8 @@ function createHarness(
     await run(args);
     await new Promise((done) => setTimeout(done));
   };
+  emit("session_start", { reason: "startup" });
+  ctx.ui.setStatus.mockClear();
   return {
     ctx,
     session,
@@ -173,10 +202,16 @@ function createHarness(
     emit,
     run,
     summarize,
-    /** Pick, wait, and answer the confirmation. */
-    compact: async (args?: string) => {
-      await summarize(args);
-      if (requests.length > 0 && getSectionStatus(ctx)) await run();
+    /** What stands above the input, if anything. */
+    readWidget: (): string | undefined =>
+      widget
+        ?.render(200)
+        .map((line: string) => line.trim())
+        .join("\n"),
+    /** The agent finishes its turn. */
+    settle: async () => {
+      emit("agent_settled");
+      await new Promise((done) => setTimeout(done, 5));
     },
     renderMarker: (data: unknown, expanded = false) =>
       renderMarker(
@@ -195,13 +230,10 @@ function createHarness(
   };
 }
 
-function getSectionStatus(ctx: any): string | undefined {
-  return ctx.ui.setStatus.mock.calls
-    .filter(([key]: [string]) => key === "pi-supercompact:section")
-    .at(-1)?.[1];
-}
-
 describe("section command", () => {
+  // A spinner would go on after a test that ends while the section waits.
+  afterEach(() => disposeWidget());
+
   beforeAll(() => {
     initTheme();
     // Session events read the settings, which must not be the developer's own.
@@ -213,7 +245,7 @@ describe("section command", () => {
   it("replaces the picked section with the summary", async () => {
     const harness = createHarness();
 
-    await harness.compact();
+    await harness.summarize();
 
     const context = harness.readContext();
     expect(context).toContain("the secret is 80417");
@@ -226,7 +258,7 @@ describe("section command", () => {
   it("sends the conversation with the session's own ID, and records the usage", async () => {
     const harness = createHarness();
 
-    await harness.compact("section keep the secret");
+    await harness.summarize("section keep the secret");
 
     expect(harness.requests).toHaveLength(2);
     for (const { context, options } of harness.requests) {
@@ -246,7 +278,7 @@ describe("section command", () => {
     const system = { role: "system", content: "replaced prompt", timestamp: 0 };
     harness.emit("context_with_system", { messages: [system] });
 
-    await harness.compact();
+    await harness.summarize();
 
     expect(harness.requests[0].context.messages[0]).toEqual(system);
   });
@@ -257,30 +289,73 @@ describe("section command", () => {
     harness.emit("context_with_system", { messages: [system] });
     harness.emit("session_start", { reason: "resume" });
 
-    await harness.compact();
+    await harness.summarize();
 
     expect(JSON.stringify(harness.requests[0].context.messages)).not.toContain(
       "replaced prompt",
     );
   });
 
-  it("asks once, with the message and the sizes", async () => {
+  it("asks nothing when the writer and the checker agree", async () => {
     const harness = createHarness();
 
-    await harness.compact();
+    await harness.summarize();
+
+    expect(harness.ctx.ui.select).not.toHaveBeenCalled();
+    expect(harness.ctx.ui.custom).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["the setting asks for it", { settings: REVIEW }, "summary is ready"],
+    ["they do not agree", { replies: NEVER_AGREED }, "did not agree"],
+  ])("asks before it applies when %s", async (_name, options, message) => {
+    const harness = createHarness(options);
+    const context = harness.readContext();
+
+    await harness.summarize();
+
+    expect(harness.readContext()).toBe(context);
+    expect(harness.ctx.ui.select).not.toHaveBeenCalled();
+    expect(harness.readWidget()).toContain("run /supercompact section");
+    expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
+      expect.stringContaining(message),
+      "info",
+    );
+
+    await harness.run();
 
     expect(harness.ctx.ui.select).toHaveBeenCalledOnce();
     const [title] = harness.ctx.ui.select.mock.calls[0];
     expect(title).toContain('"second request"');
     expect(title).toMatch(/~\d+ → ~\d+ tokens/);
+    expect(harness.readContext()).toContain("the secret is 80417");
+    expect(harness.readWidget()).toBeUndefined();
+  });
+
+  it("asks when the settings are invalid", async () => {
+    const harness = createHarness({
+      settings: { "pi-supercompact": { reviewSections: "yes" } },
+    });
+    expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("reviewSections must be true or false"),
+      "warning",
+    );
+
+    await harness.summarize();
+
+    expect(harness.readWidget()).toContain("run /supercompact section");
   });
 
   it("quotes both ends of a longer section, also when their texts are the same", async () => {
-    const harness = createHarness({ keys: [HOME, ENTER, DOWN, ENTER] });
+    const harness = createHarness({
+      keys: [HOME, ENTER, DOWN, ENTER],
+      settings: REVIEW,
+    });
     const [first] = harness.session.getEntries();
     harness.session.appendContextEdit(first.id, { content: "second request" });
 
-    await harness.compact();
+    await harness.summarize();
+    await harness.run();
 
     const [title] = harness.ctx.ui.select.mock.calls[0];
     expect(title).toContain('From: "second request"');
@@ -293,7 +368,7 @@ describe("section command", () => {
   ])("records %s", async (_name, keys, to) => {
     const harness = createHarness({ keys });
 
-    await harness.compact();
+    await harness.summarize();
 
     const marker = harness.session.getLeafEntry() as any;
     expect(marker.data.from).toBe("second request");
@@ -305,7 +380,7 @@ describe("section command", () => {
     const originals = harness.session.getBranch().slice(2, 4);
     vi.spyOn(harness.session, "getSessionFile").mockReturnValue("/x.jsonl");
 
-    await harness.compact();
+    await harness.summarize();
 
     const context = harness.readContext();
     expect(context).toContain("$PI_SESSION_FILE");
@@ -315,7 +390,7 @@ describe("section command", () => {
   it("does not mention a session file when there is none", async () => {
     const harness = createHarness();
 
-    await harness.compact();
+    await harness.summarize();
 
     expect(harness.readContext()).not.toContain("$PI_SESSION_FILE");
   });
@@ -323,13 +398,10 @@ describe("section command", () => {
   it("says that it worked", async () => {
     const harness = createHarness();
 
-    await harness.compact();
+    await harness.summarize();
 
-    expect(getSectionStatus(harness.ctx)).toBeUndefined();
-    expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-      "Section compacted. The agent now sees the summary.",
-      "info",
-    );
+    expect(harness.readWidget()).toBeUndefined();
+    expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(APPLIED, "info");
     const { data } = harness.session.getLeafEntry() as any;
     const collapsed = harness.renderMarker(data);
     expect(collapsed).toContain("[section compacted]");
@@ -366,7 +438,7 @@ describe("section command", () => {
       },
     });
 
-    await harness.compact();
+    await harness.summarize();
 
     // Both side conversations continue from the same messages, for the cache.
     const [first, second] = harness.requests.map(({ context }) =>
@@ -382,9 +454,12 @@ describe("section command", () => {
     }
   });
 
-  it("shows what it does, and opens nothing by itself", async () => {
-    const harness = createHarness({
+  it("shows a spinner with what it does, and stops it", async () => {
+    const steps: Array<string | undefined> = [];
+    const stop = vi.spyOn(Loader.prototype, "stop");
+    const harness: ReturnType<typeof createHarness> = createHarness({
       onRequest: async ({ run }) => {
+        steps.push(harness.readWidget());
         await run();
         expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
           expect.stringContaining("still being summarized"),
@@ -395,22 +470,173 @@ describe("section command", () => {
 
     await harness.summarize();
 
-    const statuses = harness.ctx.ui.setStatus.mock.calls
-      .filter(([key]: [string]) => key === "pi-supercompact:section")
-      .map(([, status]: [string, string]) => status);
-    expect(statuses).toEqual([
-      "Section: writing the summary 🗜️ ",
-      "Section: checking the summary (1 of at most 3) 🗜️ ",
-      "Section ready: /supercompact section 🗜️ ",
+    expect(steps).toEqual([
+      expect.stringMatching(
+        /^\S Compacting section: writing the summary… \(\/supercompact abort to cancel\)$/,
+      ),
+      expect.stringMatching(/^\S Compacting section: checking the summary/),
     ]);
-    expect(harness.ctx.ui.custom).toHaveBeenCalledOnce();
-    expect(harness.ctx.ui.select).not.toHaveBeenCalled();
+    expect(harness.readWidget()).toBeUndefined();
+    const spinners = new Set(stop.mock.contexts);
+    expect(spinners.size).toBe(2);
+    for (const spinner of spinners) {
+      expect((spinner as any).intervalId).toBeNull();
+    }
+    stop.mockRestore();
+  });
+
+  describe("while the agent works", () => {
+    async function summarizeWhileBusy(
+      options: Parameters<typeof createHarness>[0] = {},
+    ) {
+      const agent = { idle: true };
+      const harness = createHarness({
+        ...options,
+        idle: () => agent.idle,
+        onRequest: () => {
+          agent.idle = false;
+        },
+      });
+      const context = harness.readContext();
+      await harness.summarize();
+      return { harness, agent, context };
+    }
+
+    it("waits, and applies the summary when the agent finishes", async () => {
+      const { harness, agent, context } = await summarizeWhileBusy();
+      expect(harness.readContext()).toBe(context);
+      expect(harness.readWidget()).toContain("waiting for the agent to finish");
+
+      agent.idle = true;
+      harness.emit("agent_settled");
+      // Pi's own work after this event comes first, also what it awaits.
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      expect(harness.ctx.navigateTree).not.toHaveBeenCalled();
+      await harness.settle();
+
+      expect(harness.readContext()).toContain("the secret is 80417");
+      expect(harness.ctx.navigateTree).toHaveBeenCalledOnce();
+      expect(harness.readWidget()).toBeUndefined();
+    });
+
+    it("keeps waiting when the next turn has already started", async () => {
+      const { harness, agent, context } = await summarizeWhileBusy();
+
+      await harness.settle();
+
+      expect(harness.readContext()).toBe(context);
+      expect(harness.readWidget()).toContain("waiting for the agent to finish");
+
+      agent.idle = true;
+      await harness.settle();
+
+      expect(harness.readContext()).toContain("the secret is 80417");
+    });
+
+    it("opens no confirmation while it waits", async () => {
+      const { harness } = await summarizeWhileBusy();
+
+      await harness.run();
+
+      expect(harness.ctx.ui.select).not.toHaveBeenCalled();
+      expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
+        expect.stringContaining("applied when the agent finishes"),
+        "info",
+      );
+    });
+
+    it("waits after the user confirmed too", async () => {
+      const { harness, agent, context } = await summarizeWhileBusy({
+        settings: REVIEW,
+      });
+
+      await harness.run();
+      expect(harness.readContext()).toBe(context);
+
+      agent.idle = true;
+      await harness.settle();
+      expect(harness.readContext()).toContain("the secret is 80417");
+      expect(harness.ctx.ui.select).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ["the user aborts", (h: any) => h.run("abort")],
+      ["the session ends", (h: any) => h.emit("session_shutdown")],
+    ])("changes nothing when %s", async (_name, stop) => {
+      const { harness, agent, context } = await summarizeWhileBusy();
+      agent.idle = true;
+      // Also when the turn has just finished.
+      harness.emit("agent_settled");
+
+      await stop(harness);
+      await harness.settle();
+
+      expect(harness.readContext()).toBe(context);
+      expect(harness.ctx.navigateTree).not.toHaveBeenCalled();
+      expect(harness.ctx.abort).not.toHaveBeenCalled();
+      expect(harness.readWidget()).toBeUndefined();
+    });
+
+    it("tries again when a turn starts at the same moment", async () => {
+      const { harness, agent } = await summarizeWhileBusy();
+      agent.idle = true;
+      harness.ctx.navigateTree.mockImplementationOnce(async () => {
+        agent.idle = false;
+        throw new Error("Wait for the current response to finish.");
+      });
+      await harness.settle();
+      expect(harness.readWidget()).toContain("waiting for the agent to finish");
+
+      agent.idle = true;
+      await harness.settle();
+
+      expect(harness.readContext()).toContain("the secret is 80417");
+    });
+
+    it("does not start twice", async () => {
+      const { harness, agent } = await summarizeWhileBusy();
+      agent.idle = true;
+      let finish = () => {};
+      harness.ctx.navigateTree.mockImplementationOnce(async () => {
+        await new Promise<void>((done) => (finish = done));
+        return { cancelled: false };
+      });
+      await harness.settle();
+      await harness.settle();
+      await harness.run();
+      finish();
+
+      expect(harness.ctx.navigateTree).toHaveBeenCalledOnce();
+      expect(harness.ctx.ui.select).not.toHaveBeenCalled();
+    });
+  });
+
+  it("waits while a full supercompaction is prepared, and applies when that ends without a turn", async () => {
+    let started = false;
+    const harness = createHarness({
+      onRequest: async ({ run }) => {
+        if (!started) await run("run");
+        started = true;
+      },
+    });
+    const context = harness.readContext();
+
+    await harness.summarize();
+
+    expect(harness.readContext()).toBe(context);
+    expect(harness.readWidget()).toContain("waiting for the agent to finish");
+
+    await harness.run("agent-driven-deny");
+    await new Promise((done) => setTimeout(done, 5));
+
+    expect(harness.readContext()).toContain("the secret is 80417");
+    expect(harness.readWidget()).toBeUndefined();
   });
 
   it("scales the sizes to the context size that the provider reported", async () => {
     const readSize = async (contextTokens: number | null) => {
       const harness = createHarness({ contextTokens });
-      await harness.compact();
+      await harness.summarize();
       return (harness.session.getLeafEntry() as any).data;
     };
     const plain = await readSize(null);
@@ -427,11 +653,13 @@ describe("section command", () => {
 
   it("uses the summary as the user edited it", async () => {
     const harness = createHarness({
+      settings: REVIEW,
       choices: ["View or edit the summary", "Yes"],
     });
     harness.ctx.ui.editor.mockResolvedValue("edited by hand");
 
-    await harness.compact();
+    await harness.summarize();
+    await harness.run();
 
     expect(harness.readContext()).toContain("edited by hand");
   });
@@ -439,7 +667,7 @@ describe("section command", () => {
   describe("changes nothing", () => {
     async function expectNoChange(harness: ReturnType<typeof createHarness>) {
       const context = harness.readContext();
-      await harness.compact();
+      await harness.summarize();
       expect(harness.readContext()).toBe(context);
     }
 
@@ -466,17 +694,27 @@ describe("section command", () => {
     });
 
     it("when the user discards the summary", async () => {
-      const harness = createHarness({ choices: ["Discard the summary"] });
+      const harness = createHarness({
+        settings: REVIEW,
+        choices: ["Discard the summary"],
+      });
 
       await expectNoChange(harness);
+      await harness.run();
 
-      expect(getSectionStatus(harness.ctx)).toBeUndefined();
+      expect(harness.ctx.navigateTree).not.toHaveBeenCalled();
+      expect(harness.readWidget()).toBeUndefined();
     });
 
     it("until the user confirms a summary that was kept with escape", async () => {
-      const harness = createHarness({ choices: [undefined as any, "Yes"] });
+      const harness = createHarness({
+        settings: REVIEW,
+        choices: [undefined as any, "Yes"],
+      });
 
       await expectNoChange(harness);
+      await harness.run();
+      expect(harness.ctx.navigateTree).not.toHaveBeenCalled();
       await harness.run();
 
       expect(harness.requests).toHaveLength(2);
@@ -501,12 +739,12 @@ describe("section command", () => {
     });
 
     it("when the user aborts with a finished summary", async () => {
-      const harness = createHarness();
+      const harness = createHarness({ settings: REVIEW });
 
       await harness.summarize();
       await harness.run("abort");
 
-      expect(getSectionStatus(harness.ctx)).toBeUndefined();
+      expect(harness.readWidget()).toBeUndefined();
       expect(harness.ctx.navigateTree).not.toHaveBeenCalled();
     });
 
@@ -517,7 +755,7 @@ describe("section command", () => {
 
       await expectNoChange(harness);
 
-      expect(getSectionStatus(harness.ctx)).toBeUndefined();
+      expect(harness.readWidget()).toBeUndefined();
       expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
         expect.stringContaining("no connection"),
         "error",
@@ -525,12 +763,12 @@ describe("section command", () => {
     });
 
     it("when the session ends while the summary is written, and leaves the next one alone", async () => {
-      let statusCalls = 0;
+      let widgetCalls = 0;
       const harness: ReturnType<typeof createHarness> = createHarness({
         onRequest: ({ emit }) => {
           emit("session_shutdown");
           // Pi makes the context throw from here on.
-          statusCalls = harness.ctx.ui.setStatus.mock.calls.length;
+          widgetCalls = harness.ctx.ui.setWidget.mock.calls.length;
         },
       });
 
@@ -539,46 +777,26 @@ describe("section command", () => {
       expect(harness.requests).toHaveLength(1);
       expect(harness.appendUsage).not.toHaveBeenCalled();
       expect(harness.ctx.ui.notify).not.toHaveBeenCalled();
-      expect(harness.ctx.ui.setStatus).toHaveBeenCalledTimes(statusCalls);
-      expect(getSectionStatus(harness.ctx)).toBeUndefined();
+      expect(harness.ctx.ui.setWidget).toHaveBeenCalledTimes(widgetCalls);
+      expect(harness.readWidget()).toBeUndefined();
     });
 
-    it("while a turn runs, and keeps the summary for later", async () => {
-      let idle = true;
-      const harness = createHarness({
-        idle: () => idle,
-        choices: ["Yes", "Yes"],
+    it("when the section was compacted away meanwhile", async () => {
+      const harness: ReturnType<typeof createHarness> = createHarness({
+        onRequest: () => {
+          const last = harness.session.getLeafId()!;
+          harness.session.appendCompaction("all of it", last, 100);
+        },
       });
-      const context = harness.readContext();
+
       await harness.summarize();
-      idle = false;
-
-      await harness.run();
-
-      expect(harness.readContext()).toBe(context);
-      expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-        expect.stringContaining("The summary is kept."),
-        "warning",
-      );
-
-      idle = true;
-      await harness.run();
-
-      expect(harness.readContext()).toContain("the secret is 80417");
-    });
-
-    it("when the section was compacted away at the confirmation", async () => {
-      const harness = createHarness();
-      harness.ctx.ui.select.mockImplementation(async () => {
-        const last = harness.session.getLeafId()!;
-        harness.session.appendCompaction("all of it", last, 100);
-        return "Yes";
-      });
-
-      await harness.compact();
 
       expect(harness.ctx.navigateTree).not.toHaveBeenCalled();
-      expect(harness.ctx.ui.editor).toHaveBeenCalledOnce();
+      expect(harness.readWidget()).toBeUndefined();
+      expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
+        expect.stringContaining("has changed or is gone"),
+        "warning",
+      );
     });
 
     it("when the summary is not smaller than the section", async () => {
@@ -597,27 +815,45 @@ describe("section command", () => {
 
     it("when an edit makes the summary longer than the section", async () => {
       const harness = createHarness({
+        settings: REVIEW,
         choices: ["View or edit the summary", "Yes"],
       });
       harness.ctx.ui.editor.mockResolvedValue("long ".repeat(1_000));
 
       await expectNoChange(harness);
+      await harness.run();
 
+      expect(harness.ctx.navigateTree).not.toHaveBeenCalled();
       expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
         expect.stringContaining("not smaller"),
         "warning",
       );
     });
 
-    it("when another extension prevents the navigation", async () => {
+    it("when another extension prevents the navigation, and keeps the summary", async () => {
       const harness = createHarness({ navigationCancelled: true });
 
       await expectNoChange(harness);
 
       expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-        expect.stringContaining("another extension"),
+        expect.stringContaining("another extension prevented it."),
         "error",
       );
+      expect(harness.readWidget()).toContain("run /supercompact section");
+    });
+
+    it("when the navigation fails, and keeps the summary", async () => {
+      const harness = createHarness();
+      harness.ctx.navigateTree.mockRejectedValueOnce(new Error("no luck."));
+
+      await expectNoChange(harness);
+      await harness.run();
+
+      expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
+        "The section was not compacted: no luck. The summary is kept.",
+        "error",
+      );
+      expect(harness.readContext()).toContain("the secret is 80417");
     });
   });
 
@@ -627,7 +863,7 @@ describe("section command", () => {
   ])("refuses %s", async (_name, options, message) => {
     const harness = createHarness(options);
 
-    await harness.compact();
+    await harness.summarize();
 
     expect(harness.ctx.ui.custom).not.toHaveBeenCalled();
     expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
@@ -640,7 +876,7 @@ describe("section command", () => {
     const harness = createHarness();
     harness.session.resetLeaf();
 
-    await harness.compact();
+    await harness.summarize();
 
     expect(harness.ctx.ui.custom).not.toHaveBeenCalled();
     expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
@@ -681,7 +917,7 @@ describe("section command", () => {
       const ownId = harness.session.getSessionId();
       writeFileSync(getStatePath(ownId), "state");
 
-      await harness.compact();
+      await harness.summarize();
       await harness.summarize();
 
       const ids = harness.requests.map(({ options }) => options.sessionId);

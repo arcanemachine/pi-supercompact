@@ -794,6 +794,7 @@ describe("configuration and live-session permission", () => {
         prepareAtPercent: 75,
         forceAtPercent: 90,
       },
+      reviewSections: false,
     });
   });
 
@@ -821,6 +822,7 @@ describe("configuration and live-session permission", () => {
         prepareAtPercent: 80,
         forceAtPercent: 90,
       },
+      reviewSections: true,
     });
   });
 
@@ -868,6 +870,7 @@ describe("configuration and live-session permission", () => {
         prepareAtPercent: 80,
         forceAtPercent: 90,
       },
+      reviewSections: false,
     });
   });
 
