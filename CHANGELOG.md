@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0 - 2026-12-30
+
+- Add `/supercompact section` to compact only a part of the conversation. Pick the first and last message from a list with token counts; one side conversation writes the summary and another checks it against the original messages before you confirm.
+- Require Pi 1.8.0 or later.
+
 ## 0.8.0 - 2026-12-30
 
 - Show Pi's spinner with `Compacting…` instead of the summary text while it is written. Afterwards, open or close the summary with `Ctrl+O` on Pi's `[compaction]` row.
