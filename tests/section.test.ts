@@ -12,7 +12,7 @@ import {
   getTokenScale,
   measureSection,
   buildSectionChange,
-  writeSectionChange,
+  writeSectionChanges,
   SECTION_MARKER_TYPE,
   sumTokens,
 } from "../src/section.js";
@@ -236,10 +236,13 @@ describe("section ranges", () => {
 });
 
 const writeSection = (
-  editor: Parameters<typeof writeSectionChange>[0],
+  editor: Parameters<typeof writeSectionChanges>[0],
   marker: Parameters<typeof buildSectionChange>[0],
   replacement: string,
-) => writeSectionChange(editor, buildSectionChange(marker, replacement));
+) =>
+  writeSectionChanges(editor, {
+    changes: [buildSectionChange(marker, replacement)],
+  });
 
 describe("section edits", () => {
   function createEditableSession() {

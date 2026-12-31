@@ -144,7 +144,13 @@ Both side conversations use the session's model and its prompt cache, cannot run
 
 The agent gets a list of your messages with their sizes, and your hint if you give one. If the choice is clear, it picks a finished part and tells you which. If not, it asks you first. The rest works as above, and the agent can go on working meanwhile. If it has stopped by the time the summary is applied, it is told to go on with unfinished work. `/supercompact abort` cancels it at any point.
 
-The agent cannot do this unless you run the command. `agent-driven-allow` and the other permissions below cover only full supercompaction. The agent picks among whole messages of yours, each with all its responses. To split a long run, pick the section yourself.
+Each number in the agent's list is a message of yours with all responses to it. A long response is split about every 20k tokens. The agent can pick several parts at once: they are summarized at the same time and applied together. If a summary fails or stays disputed, that part stays as it is, and you are told.
+
+### Let the agent compact sections by itself
+
+After `/supercompact agent-driven-allow`, or with the matching [settings](#configuration), the agent can compact finished parts whenever it sees fit, without the command above. The same permission covers full supercompaction, so the agent can choose between them. `/supercompact agent-driven-allow-once` allows it for one time.
+
+It cannot pick about the latest 20k tokens. You see a row for each part, and `/supercompact section --undo` brings back one after the other. The permission that asks for confirmation does not cover sections, and `reviewSections` does not apply to the ones that the agent starts itself.
 
 ### Bring back a section
 
@@ -219,7 +225,7 @@ settings are ignored for untrusted projects.
 - `agentRequestsRequireConfirmation` defaults to `false`. Set it to `true` to opt configured agent-driven requests into the final TUI or RPC confirmation dialog. It does not grant permission by itself.
 - `requireConfirmation` is no longer recognized or used.
 - `automatic` is optional. It enables automatic supercompact only when `enabled` is `true`. `prepareAtPercent` and `forceAtPercent` default to 80 and 90 when omitted. They must be finite percentages above 0 and below 100, with `prepareAtPercent` below `forceAtPercent`.
-- `reviewSections` defaults to `false`. Set it to `true` to confirm each summary of `/supercompact section` before it replaces anything.
+- `reviewSections` defaults to `false`. Set it to `true` to confirm each summary of `/supercompact section` before it replaces anything. It does not apply to sections that the agent starts by itself.
 - `checkSummary` defaults to `true`. Set it to `false` to use the summary of a full supercompaction as the agent wrote it. Summaries of sections are always checked.
 
 For one Pi process, `--supercompact-auto` enables automatic supercompact and `--no-supercompact-auto` disables it. If both are supplied, the negative flag wins. Live `/supercompact auto-enable` or `/supercompact auto-disable` settings override flags; flags override trusted project or global configuration. These controls affect automatic triggering only, not the extension's tools or manual `/supercompact` commands.
@@ -241,7 +247,7 @@ A recognized property with an invalid type or value makes that configuration inv
 The extension registers these tools once when it loads and keeps their schemas active throughout the extension session:
 
 - `supercompact` — the public request interface
-- `supercompact_section` — the agent's pick after `/supercompact section --agent`
+- `supercompact_section` — compacts sections that the agent picks, after `/supercompact section --agent` or with its own permission
 - `record_supercompact_decision` — internal canonical-summary workflow control
 
 Tool visibility does not grant authority. The public tool checks effective configured or live-session permission, an unused `run` grant, or an armed one-shot grant; workflow and confirmation state; internal-tool availability; exact-next-action validity; UI capability when configured confirmation is enabled; and authorization again at the last applicable boundary. The internal tool accepts exactly one short call only during the dedicated continuation-decision phase, with no other tool calls, and all confirmed stop constraints intact. Incidental prose is tolerated. Calls outside that phase are ignored silently instead of generating corrective context. The following canonical-summary phase accepts only a non-empty ordinary Markdown handoff and no tool calls.

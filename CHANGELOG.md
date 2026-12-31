@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Let the agent compact finished sections by itself, with the permission that already covers full supercompaction (`/supercompact agent-driven-allow`, or the settings without confirmation). If you have set that permission, it now covers sections, too.
+- Compact several sections at once. Their summaries are written at the same time and applied together.
+- Split long responses in the agent's list, so that it can pick a part of a long job.
+- When the agent picked a section and its summary stays disputed, leave the section as it is instead of asking.
+
 ## 0.15.1 - 2026-12-31
 
 - Fix side conversations that sent the whole conversation again instead of reading it from the prompt cache, once another extension had left out or changed a message or the system prompt. In a long session, that could use up a quota within a minute.

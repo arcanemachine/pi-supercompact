@@ -38,18 +38,25 @@ import {
   SECTION_MARKER_TYPE,
   toDrafts,
   UNDO_MARKER_TYPE,
-  writeSectionChange,
+  writeSectionChanges,
   type SectionChange,
+  type SectionChanges,
+  type SectionEdit,
   type SectionMarker,
   type SectionPick,
   type SectionRows,
   type UndoMarker,
 } from "./section.js";
 import {
+  buildList,
   buildPickRequest,
+  buildUsedRequest,
   GO_ON_MESSAGE,
-  listUserRows,
-  readPick,
+  isUsedRequest,
+  leaveOutLatestRows,
+  listRows,
+  readPicks,
+  USED_LIST,
 } from "./section-agent.js";
 import { buildUndoChange } from "./section-undo.js";
 import {
@@ -74,6 +81,7 @@ const CONTINUATION_OUTCOME_ENTRY_TYPE = "pi-supercompact:continuation-outcome";
 const SESSION_PERMISSION_ENTRY_TYPE = "pi-supercompact:session-permission";
 const SESSION_AUTOMATIC_ENTRY_TYPE = "pi-supercompact:session-automatic";
 const SECTION_REQUEST_TYPE = "pi-supercompact:section-request";
+const SECTION_GO_ON_TYPE = "pi-supercompact:section-go-on";
 const DECISION_TOOL_NAME = "record_supercompact_decision";
 const AGENT_TOOL_NAME = "supercompact";
 const SECTION_TOOL_NAME = "supercompact_section";
@@ -82,7 +90,6 @@ const STATUS_KEY = "pi-supercompact";
 const SECTION_WIDGET_KEY = "pi-supercompact:section";
 const CHECK_WIDGET_KEY = "pi-supercompact:check";
 const CLAUDE_BRIDGE_PROVIDER = "claude-bridge";
-const SECTION_APPLIED = "Section compacted. The agent now sees the summary.";
 const SECTION_IS_GONE =
   "The section was not compacted: it has changed or is gone.";
 const SECTION_NEEDS_IDLE =
@@ -301,13 +308,25 @@ const AgentToolParameters = Type.Object(
 
 const SectionToolParameters = Type.Object(
   {
-    from: Type.Integer({ description: "Number of the first message" }),
-    to: Type.Integer({ description: "Number of the last message, included" }),
-    instructions: Type.Optional(
-      Type.String({
-        description:
-          "Only what the user asked the summary to keep or leave out",
-      }),
+    sections: Type.Optional(
+      Type.Array(
+        Type.Object(
+          {
+            from: Type.Integer({ description: "Number of the first message" }),
+            to: Type.Integer({
+              description: "Number of the last message, included",
+            }),
+            instructions: Type.Optional(
+              Type.String({
+                description:
+                  "Only what the user asked the summary to keep or leave out",
+              }),
+            ),
+          },
+          { additionalProperties: false },
+        ),
+        { minItems: 1, description: "Leave out to get the list" },
+      ),
     ),
   },
   { additionalProperties: false },
@@ -621,27 +640,40 @@ function staticComponent(lines: string[]) {
 interface SectionRequest {
   state: "picking";
   ctx: ExtensionCommandContext;
-  source: SectionRows;
 }
 
-/** A picked section, from the pick until it is applied or dropped. */
-interface SectionJob {
-  /**
-   * `queued` waits for the turn in which the agent picked it, `review` for the
-   * user, and `waiting` for the agent to finish.
-   */
-  state: "queued" | "summarizing" | "review" | "waiting" | "applying";
-  /** The agent picked it, and is told to go on if it has stopped by then. */
-  agentGoesOn: boolean;
-  /** Only the context of a command can apply it. */
-  ctx: ExtensionCommandContext;
-  source: SectionRows;
+/** One of the sections that are compacted together. */
+interface SectionPart {
   pick: SectionPick;
   entryIds: string[];
   instructions: string;
-  controller: AbortController;
   /** Absent until it is written. */
   summary?: SettledSummary;
+}
+
+/** The picked sections, from the pick until they are applied or dropped. */
+interface SectionJob {
+  /**
+   * `queued` waits for the turn in which the agent picked them, `review` for the
+   * user, and `waiting` for the agent to finish a step.
+   */
+  state: "queued" | "summarizing" | "review" | "waiting" | "applying";
+  ctx: ExtensionContext;
+  /** Absent if the agent started it. Only a command can change an idle session. */
+  commandCtx?: ExtensionCommandContext;
+  source: SectionRows;
+  parts: SectionPart[];
+  /** Set if the agent picked: the tool call that gave it the list, if one did. */
+  agentPick?: { listCallId?: string };
+  /** The agent is told to go on if it has stopped by then. */
+  agentGoesOn: boolean;
+  controller: AbortController;
+}
+
+/** What the numbers in the agent's list stand for. */
+interface SectionList {
+  source: SectionRows;
+  callId?: string;
 }
 
 export function buildPreparationPrompt(
@@ -1080,7 +1112,9 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   let confirmationAbortController: AbortController | undefined;
   let confirmationRevoked = false;
   let sectionJob: SectionRequest | SectionJob | undefined;
-  /** The hidden message to the agent about a section that is still in use. */
+  /** The latest one, until sections are picked from it or the history changes. */
+  let sectionList: SectionList | undefined;
+  /** The request to pick sections, while the agent works on it. */
   let sectionMessageId: string | undefined;
   let reviewSections = false;
   let checkSummary = true;
@@ -1779,42 +1813,81 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return { permission };
   };
 
+  /** Why the agent cannot compact sections now, if so. */
+  const findAgentObstacle = (ctx: ExtensionContext): string | undefined => {
+    if (sectionJob?.state === "picking") return undefined;
+    if (sectionJob) {
+      return "Sections are already being compacted. Go on with your work; they are applied by themselves.";
+    }
+    if (supercompactionIsActive()) return "A supercompaction is active.";
+    if (!getSectionEditor(ctx.sessionManager) || !ctx.model) {
+      return "Sections cannot be compacted in this session.";
+    }
+    return oneShotNoConfirmGrant ||
+      effectivePermission() === "allowed-noconfirm"
+      ? undefined
+      : "This needs the user's permission. The user can run /supercompact agent-driven-allow, /supercompact agent-driven-allow-once, or /supercompact section --agent. Do not retry; tell the user.";
+  };
+
   pi.registerTool({
     name: SECTION_TOOL_NAME,
     label: "Supercompact Section",
     description:
-      "Compact the part of the conversation you picked. Works only after the user runs /supercompact section --agent.",
+      "Compact finished parts of this conversation, and keep the rest word for word. Call it without arguments for the list to pick from. Needs the user's permission, or /supercompact section --agent.",
     parameters: SectionToolParameters,
     executionMode: "sequential",
-    async execute(_toolCallId, params) {
-      if (sectionJob?.state !== "picking") {
+    async execute(toolCallId, { sections }, _signal, _onUpdate, ctx) {
+      const obstacle = findAgentObstacle(ctx);
+      if (obstacle) throw new Error(obstacle);
+      const reply = (text: string) => ({
+        content: [{ type: "text" as const, text }],
+        details: undefined,
+      });
+
+      if (!sections) {
+        // After the command, the agent already has a list, and keeps that one.
+        const source =
+          sectionJob && sectionList
+            ? sectionList.source
+            : leaveOutLatestRows(readSectionRows(ctx));
+        if (listRows(source).length === 0) {
+          throw new Error("There is nothing to compact yet.");
+        }
+        sectionList = { source, callId: toolCallId };
+        return reply(buildList(source));
+      }
+      if (!sectionList) {
         throw new Error(
-          sectionJob
-            ? "A section is already being compacted."
-            : "Only the user can start this, with /supercompact section --agent.",
+          "There is no current list. Call this without arguments first.",
         );
       }
-      const { ctx, source } = sectionJob;
-      const pick = readPick(source, params.from, params.to);
+
+      const { source, callId } = sectionList;
+      const picks = readPicks(source, sections);
+      const commandCtx =
+        sectionJob?.state === "picking" ? sectionJob.ctx : undefined;
       sectionJob = {
-        ...createSectionJob(source, pick, params.instructions ?? "", ctx),
         state: "queued",
+        ctx: commandCtx ?? ctx,
+        commandCtx,
+        source,
+        parts: picks.map(({ instructions, ...pick }) =>
+          createPart(source, pick, instructions),
+        ),
+        agentPick: { listCallId: callId },
         agentGoesOn: true,
+        controller: new AbortController(),
       };
-      showSectionProgress(ctx, "waiting for the agent's next step");
-      const { rows } = source;
-      const ends = [pick.first, ...(pick.first === pick.end ? [] : [pick.end])]
-        .map((row) => `"${previewWords(rows[row].text)}"`)
-        .join(" to ");
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Compacting ${pick.description}: ${ends}. It runs in the background and is applied by itself. Go on with your work meanwhile; do not wait for it.`,
-          },
-        ],
-        details: undefined,
-      };
+      sectionList = undefined;
+      if (!commandCtx && oneShotNoConfirmGrant) {
+        oneShotNoConfirmGrant = undefined;
+        updateStatus(ctx);
+      }
+      showSectionProgress(sectionJob, "waiting for the agent's next step");
+      const names = sectionJob.parts.map((part) => describePart(source, part));
+      return reply(
+        `Compacting ${names.join("; ")}. It runs in the background and is applied by itself. Go on with your work meanwhile; do not wait for it.`,
+      );
     },
   });
 
@@ -2271,7 +2344,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       }
 
       if (isSectionRequestMessage(message)) {
-        if (requestIdFromDetails(message.details) === sectionMessageId) {
+        if (
+          requestIdFromDetails(message.details) === sectionMessageId ||
+          isUsedRequest(message.content)
+        ) {
           messages.push(message);
         } else {
           changed = true;
@@ -2999,6 +3075,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     key: string,
     text: string,
   ): void => {
+    if (!ctx.hasUI) return;
     ctx.ui.setWidget(key, (tui, theme) => {
       const loader = new Loader(
         tui,
@@ -3015,21 +3092,28 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     });
   };
 
-  const showSectionProgress = (ctx: ExtensionContext, step: string): void =>
-    showProgress(ctx, SECTION_WIDGET_KEY, `Compacting section: ${step}`);
+  const showSectionProgress = (
+    { ctx, parts }: SectionJob,
+    step: string,
+  ): void => {
+    const what = parts.length === 1 ? "section" : `${parts.length} sections`;
+    showProgress(ctx, SECTION_WIDGET_KEY, `Compacting ${what}: ${step}`);
+  };
 
   const dropSectionJob = (ctx: ExtensionContext, reason?: Error): boolean => {
+    sectionList = undefined;
     if (!sectionJob) return false;
     if (sectionJob.state !== "picking") sectionJob.controller.abort(reason);
     sectionJob = undefined;
     // During a run, a change of what was sent would miss the prompt cache.
     if (ctx.isIdle()) sectionMessageId = undefined;
-    ctx.ui.setWidget(SECTION_WIDGET_KEY, undefined);
+    if (ctx.hasUI) ctx.ui.setWidget(SECTION_WIDGET_KEY, undefined);
     return true;
   };
 
   /** The messages that the agent chose from, or is choosing from, may be gone. */
   const dropUnstartedSection = (ctx: ExtensionContext): void => {
+    sectionList = undefined;
     if (sectionJob?.state !== "picking" && sectionJob?.state !== "queued") {
       return;
     }
@@ -3142,10 +3226,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     };
   };
 
-  const measureJob = (
-    { source, pick, entryIds }: SectionJob,
+  const measurePart = (
+    { source, ctx }: SectionJob,
+    { pick, entryIds }: SectionPart,
     summary: string,
-    ctx: ExtensionContext,
   ) => {
     const sessionIsSaved = Boolean(ctx.sessionManager.getSessionFile());
     const replacement = buildReplacementText(summary, entryIds, sessionIsSaved);
@@ -3274,43 +3358,89 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       (preparationGrant && !preparationGrant.consumed),
     );
 
-  const canStillReplace = ({ entryIds, ctx }: SectionJob): boolean => {
+  const createPart = (
+    { rows }: SectionRows,
+    pick: SectionPick,
+    instructions = "",
+  ): SectionPart => ({
+    pick,
+    entryIds: getReplacedEntryIds(rows, pick),
+    instructions,
+  });
+
+  const describePart = ({ rows }: SectionRows, { pick }: SectionPart): string =>
+    [pick.first, ...(pick.first === pick.end ? [] : [pick.end])]
+      .map((row) => `"${previewWords(rows[row].text)}"`)
+      .join(" to ");
+
+  /** What the job changes. Leaves out parts that are not there anymore. */
+  const buildJobChanges = (job: SectionJob): SectionChanges => {
+    const { ctx, source, parts, agentPick } = job;
     const current = new Set(
       readSectionRows(ctx).rows.flatMap((row) => row.replaceableEntryIds),
     );
-    return entryIds.every((id) => current.has(id));
+    const changes = parts.flatMap((part): SectionChange<SectionMarker>[] => {
+      const { pick, entryIds, summary } = part;
+      if (!summary || !entryIds.every((id) => current.has(id))) return [];
+      const { replacement, size } = measurePart(job, part, summary.text);
+      const from = previewWords(source.rows[pick.first].text);
+      const to =
+        pick.first === pick.end
+          ? undefined
+          : previewWords(source.rows[pick.end].text);
+      const marker = { ...size, from, to, entryIds, summary: summary.text };
+      return [buildSectionChange(marker, replacement)];
+    });
+    // These go now, since the history changes anyway: later would miss the
+    // prompt cache once more.
+    const extraEdits = ctx.sessionManager
+      .getBranch()
+      .flatMap((entry): SectionEdit[] => {
+        const targetId = entry.id;
+        if (
+          entry.type === "message" &&
+          entry.message.role === "toolResult" &&
+          entry.message.toolCallId === agentPick?.listCallId &&
+          current.has(targetId)
+        ) {
+          return [{ targetId, replacement: { content: USED_LIST } }];
+        }
+        if (
+          entry.type === "custom_message" &&
+          sectionMessageId &&
+          requestIdFromDetails(entry.details) === sectionMessageId &&
+          typeof entry.content === "string"
+        ) {
+          const content = buildUsedRequest(entry.content);
+          return [{ targetId, replacement: { content } }];
+        }
+        return [];
+      });
+    return { changes, extraEdits };
   };
 
-  const buildJobChange = (
-    job: SectionJob,
-    summary: string,
-  ): SectionChange<SectionMarker> => {
-    const { pick, entryIds, ctx } = job;
-    const { rows } = job.source;
-    const { replacement, size } = measureJob(job, summary, ctx);
-    const isOneMessage = pick.first === pick.end;
-    return buildSectionChange(
-      {
-        ...size,
-        from: previewWords(rows[pick.first].text),
-        to: isOneMessage ? undefined : previewWords(rows[pick.end].text),
-        entryIds,
-        summary,
-      },
-      replacement,
-    );
+  const notifyApplied = (ctx: ExtensionContext, applied: number): void => {
+    if (applied === 0) notify(ctx, SECTION_IS_GONE, "warning");
+    else {
+      notify(
+        ctx,
+        applied === 1
+          ? "Section compacted. The agent now sees the summary."
+          : `${applied} sections compacted. The agent now sees the summaries.`,
+      );
+    }
   };
 
   /** Make a change count in an idle session. Returns what went wrong, if anything. */
   const navigateToChange = async (
     ctx: ExtensionCommandContext,
-    buildChange: () => SectionChange,
+    buildChanges: () => SectionChanges,
   ): Promise<string | undefined> => {
     try {
       const editor = getSectionEditor(ctx.sessionManager);
       if (!editor) return "this version of Pi cannot do that.";
       const { cancelled } = await ctx.navigateTree(
-        writeSectionChange(editor, buildChange()),
+        writeSectionChanges(editor, buildChanges()),
       );
       return cancelled ? "another extension prevented it." : undefined;
     } catch (error) {
@@ -3319,62 +3449,67 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   };
 
   /**
-   * Apply a finished summary between two requests of a run. After the last turn
-   * it is left to `agent_settled`: the agent may have to be told to go on.
+   * Apply finished summaries between two requests of a run. After its last step,
+   * an idle session follows, which is left to a command if there is one.
    */
   const applyDuringRun = (event: TurnEndEvent) => {
     const job = sectionJob;
     if (
       job?.state !== "waiting" ||
-      !job.summary ||
       event.outcome !== "completed" ||
-      event.toolResults.length === 0 ||
       supercompactionIsActive()
     ) {
       return undefined;
     }
-    const isThere = canStillReplace(job);
-    const change = isThere ? buildJobChange(job, job.summary.text) : undefined;
+    const isLastStep = event.toolResults.length === 0;
+    if (isLastStep && job.commandCtx) return undefined;
+    const all = buildJobChanges(job);
     dropSectionJob(job.ctx);
-    notify(
-      job.ctx,
-      change ? SECTION_APPLIED : SECTION_IS_GONE,
-      change ? "info" : "warning",
-    );
-    return change && { entries: [...event.entries, ...toDrafts(change)] };
+    notifyApplied(job.ctx, all.changes.length);
+    if (all.changes.length === 0) return undefined;
+    const entries = [...event.entries, ...toDrafts(all)];
+    if (!isLastStep || !job.agentGoesOn) return { entries };
+    return {
+      entries: [...entries, { type: "custom_message" as const, ...GO_ON }],
+      continue: true,
+    };
   };
 
-  /** Apply the summary now, or once the agent has finished a step. */
-  const applySection = async (
-    job: SectionJob,
-    summary: SettledSummary,
-  ): Promise<void> => {
-    const { ctx } = job;
+  /** Apply the summaries now, or once the agent has finished a step. */
+  const applySections = async (job: SectionJob): Promise<void> => {
+    const { ctx, commandCtx } = job;
     const wait = () => {
       job.state = "waiting";
-      showSectionProgress(ctx, "waiting for the agent's next step");
+      showSectionProgress(job, "waiting for the agent's next step");
     };
     if (!ctx.isIdle() || supercompactionIsActive()) {
       wait();
       return;
     }
+    if (!commandCtx) {
+      wait();
+      if (job.agentGoesOn) {
+        job.agentGoesOn = false;
+        pi.sendMessage(GO_ON, { triggerTurn: true });
+      }
+      return;
+    }
 
-    if (!canStillReplace(job)) {
+    const all = buildJobChanges(job);
+    if (all.changes.length === 0) {
       dropSectionJob(ctx);
-      notify(ctx, SECTION_IS_GONE, "warning");
+      notifyApplied(ctx, 0);
       return;
     }
 
     job.state = "applying";
-    const problem = await navigateToChange(ctx, () =>
-      buildJobChange(job, summary.text),
-    );
+    const problem = await navigateToChange(commandCtx, () => all);
     if (sectionJob !== job) return;
     if (!problem) {
       dropSectionJob(ctx);
       // Takes the place of Pi's "Navigated to selected point".
-      notify(ctx, SECTION_APPLIED);
-      if (job.agentGoesOn) sendSectionMessage(GO_ON_MESSAGE);
+      notifyApplied(ctx, all.changes.length);
+      if (job.agentGoesOn) pi.sendMessage(GO_ON, { triggerTurn: true });
     } else if (!ctx.isIdle()) {
       // A turn started at the same moment.
       wait();
@@ -3400,8 +3535,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     // Whatever calls this comes first, and so does Pi's own work after a turn.
     setTimeout(() => {
       if (sectionJob !== job) return;
-      if (job.state === "waiting" && job.summary) {
-        void applySection(job, job.summary);
+      if (job.state === "waiting") {
+        void applySections(job);
       } else if (job.state === "queued" && job.ctx.isIdle()) {
         startQueuedSection();
       }
@@ -3413,14 +3548,63 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
    * may be gone too, so nothing here may use `ctx` or `pi` then.
    */
   const summarizeInBackground = async (job: SectionJob): Promise<void> => {
-    const { pick, controller, ctx, instructions } = job;
-    const { rows } = job.source;
+    const { ctx, parts, source, agentPick } = job;
+    const sent = readSentMessages(ctx);
+    let ready = 0;
+    const problems = await Promise.all(
+      parts.map(async (part) => {
+        const problem = await summarizePart(job, part, sent);
+        ready += 1;
+        if (sectionJob === job && parts.length > 1) {
+          showSectionProgress(job, `${ready} of ${parts.length} ready`);
+        }
+        return problem;
+      }),
+    );
+    if (sectionJob !== job) return;
+
+    problems.forEach((problem, index) => {
+      if (!problem) return;
+      const subject =
+        parts.length === 1
+          ? "The section"
+          : `The section ${describePart(source, parts[index])}`;
+      const text = problem.replace(/\.$/, "");
+      notify(ctx, `${subject} was not compacted: ${text}.`, "warning");
+    });
+    job.parts = parts.filter((_, index) => !problems[index]);
+    if (job.parts.length === 0) {
+      dropSectionJob(ctx);
+    } else if (
+      !agentPick &&
+      job.parts.some((part) => part.summary?.openPoints)
+    ) {
+      askForReview(
+        job,
+        "The section is not compacted yet: the writer and the checker did not agree on the summary.",
+      );
+    } else if (reviewSections && job.commandCtx) {
+      askForReview(job, "The section summary is ready.");
+    } else {
+      await applySections(job);
+    }
+  };
+
+  /** Returns why the part stays as it is, if so. */
+  const summarizePart = async (
+    job: SectionJob,
+    part: SectionPart,
+    sent: ContextMessage[],
+  ): Promise<string | undefined> => {
+    const { ctx, controller, source, parts, agentPick } = job;
+    const { pick, entryIds, instructions } = part;
+    const { rows } = source;
     let side: ReturnType<typeof openSideConversations> | undefined;
     try {
       side = openSideConversations(
         ctx,
         controller.signal,
-        readSentMessages(ctx),
+        sent,
         "supercompact-section",
       );
       const summary = await summarizeSection(
@@ -3429,61 +3613,26 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
           lastMessage: rows[pick.last].text,
           messageBefore: rows[pick.first - 1]?.text,
           messageAfter:
-            rows[pick.last + 1]?.text ?? readTextAfter(job.entryIds, ctx),
+            rows[pick.last + 1]?.text ?? readTextAfter(entryIds, ctx),
           instructions: instructions || undefined,
         },
         side.ask,
         (step) => {
-          if (sectionJob !== job) return;
-          showSectionProgress(ctx, `${step[0].toLowerCase()}${step.slice(1)}`);
+          if (sectionJob !== job || parts.length > 1) return;
+          showSectionProgress(job, `${step[0].toLowerCase()}${step.slice(1)}`);
         },
       );
-      if (sectionJob !== job) return;
-      const { problem } = measureJob(job, summary.text, ctx);
-      if (problem) {
-        dropSectionJob(ctx);
-        notify(ctx, `The section was not compacted: ${problem}.`, "warning");
-        return;
-      }
-      job.summary = summary;
-      if (summary.openPoints) {
-        askForReview(
-          job,
-          "The section is not compacted yet: the writer and the checker did not agree on the summary.",
-        );
-      } else if (reviewSections) {
-        askForReview(job, "The section summary is ready.");
-      } else {
-        await applySection(job, summary);
-      }
+      if (sectionJob !== job) return undefined;
+      part.summary = summary;
+      return summary.openPoints && agentPick
+        ? "the writer and the checker did not agree on the summary"
+        : measurePart(job, part, summary.text).problem;
     } catch (error) {
-      if (sectionJob !== job) return;
-      dropSectionJob(ctx);
-      notify(
-        ctx,
-        `The section was not compacted. ${error instanceof Error ? error.message : String(error)}`,
-        "error",
-      );
+      return error instanceof Error ? error.message : String(error);
     } finally {
       side?.close();
     }
   };
-
-  const createSectionJob = (
-    source: SectionRows,
-    pick: SectionPick,
-    instructions: string,
-    ctx: ExtensionCommandContext,
-  ): SectionJob => ({
-    state: "summarizing",
-    ctx,
-    source,
-    pick,
-    entryIds: getReplacedEntryIds(source.rows, pick),
-    agentGoesOn: false,
-    instructions,
-    controller: new AbortController(),
-  });
 
   /** Why no section can be picked now, if so. */
   const findSectionObstacle = (
@@ -3524,23 +3673,24 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       return;
     }
 
-    const job = createSectionJob(source, pick, instructions, ctx);
+    const job: SectionJob = {
+      state: "summarizing",
+      ctx,
+      commandCtx: ctx,
+      source,
+      parts: [createPart(source, pick, instructions)],
+      agentGoesOn: false,
+      controller: new AbortController(),
+    };
     sectionJob = job;
     void summarizeInBackground(job);
   };
 
-  /** Hidden, and in the agent's context until the run is over that it starts. */
-  const sendSectionMessage = (content: string): void => {
-    sectionMessageId = createId();
-    pi.sendMessage(
-      {
-        customType: SECTION_REQUEST_TYPE,
-        content,
-        display: false,
-        details: { requestId: sectionMessageId },
-      },
-      { triggerTurn: true },
-    );
+  /** Hidden. It stays in the agent's context, so that the prompt cache holds. */
+  const GO_ON = {
+    customType: SECTION_GO_ON_TYPE,
+    content: GO_ON_MESSAGE,
+    display: false,
   };
 
   /** The agent answers with its tool, now or after it has asked the user. */
@@ -3550,20 +3700,30 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   ): void => {
     const source = readSectionRows(ctx);
     const obstacle =
-      findSectionObstacle(listUserRows(source).length, ctx) ??
+      findSectionObstacle(listRows(source).length, ctx) ??
       unavailableToolsMessage([SECTION_TOOL_NAME]);
     if (obstacle) {
       notify(ctx, obstacle, "error");
       return;
     }
 
-    sectionJob = { state: "picking", ctx, source };
+    sectionJob = { state: "picking", ctx };
+    sectionList = { source };
     // No spinner: it may be waiting for the user.
     ctx.ui.setWidget(SECTION_WIDGET_KEY, [
       "The agent is picking a section (/supercompact abort to cancel)",
     ]);
     try {
-      sendSectionMessage(buildPickRequest(source, hint));
+      sectionMessageId = createId();
+      pi.sendMessage(
+        {
+          customType: SECTION_REQUEST_TYPE,
+          content: buildPickRequest(source, hint),
+          display: false,
+          details: { requestId: sectionMessageId },
+        },
+        { triggerTurn: true },
+      );
     } catch (error) {
       dropSectionJob(ctx);
       notify(
@@ -3574,17 +3734,33 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
   };
 
-  const confirmSection = async (
+  const confirmSections = async (job: SectionJob): Promise<void> => {
+    for (const part of [...job.parts]) {
+      const isAccepted = await confirmPart(job, part);
+      if (isAccepted === undefined || sectionJob !== job) return;
+      if (!isAccepted) job.parts = job.parts.filter((other) => other !== part);
+    }
+    if (job.parts.length > 0) await applySections(job);
+    else {
+      dropSectionJob(job.ctx);
+      notify(job.ctx, "The section summary was discarded.");
+    }
+  };
+
+  /** Undefined if the user leaves it open. */
+  const confirmPart = async (
     job: SectionJob,
-    summary: SettledSummary,
-  ): Promise<void> => {
-    const { ctx, pick } = job;
-    const { rows } = job.source;
+    part: SectionPart,
+  ): Promise<boolean | undefined> => {
+    const { ctx, source } = job;
+    const { pick, summary } = part;
+    if (!summary) return false;
+    const { rows } = source;
     const yes = "Yes";
     const view = "View or edit the summary";
     const discard = "Discard the summary";
     for (;;) {
-      const { size, problem } = measureJob(job, summary.text, ctx);
+      const { size, problem } = measurePart(job, part, summary.text);
       const choice = await ctx.ui.select(
         buildSectionConfirmation(
           {
@@ -3597,22 +3773,18 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         ),
         [yes, view, discard],
       );
-      if (sectionJob !== job) return;
+      if (sectionJob !== job) return undefined;
       if (choice === view) {
         const edited = await ctx.ui.editor("Section summary", summary.text);
-        if (sectionJob !== job) return;
+        if (sectionJob !== job) return undefined;
         summary.text = edited?.trim() || summary.text;
         continue;
       }
-      if (choice === discard) {
-        dropSectionJob(ctx);
-        notify(ctx, "The section summary was discarded.");
-      } else if (choice === yes && problem) {
+      if (choice === yes && problem) {
         notify(ctx, `The section was not compacted: ${problem}.`, "warning");
-      } else if (choice === yes) {
-        await applySection(job, summary);
+        return undefined;
       }
-      return;
+      return choice === yes ? true : choice === discard ? false : undefined;
     }
   };
 
@@ -3627,10 +3799,11 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
     const problem = await navigateToChange(ctx, () => {
       const { entries } = ctx.sessionManager.buildSessionProjection();
-      return buildUndoChange(
+      const change = buildUndoChange(
         ctx.sessionManager.getBranch(),
         new Set(entries.map(({ sourceEntry }) => sourceEntry.id)),
       );
+      return { changes: [change] };
     });
     notify(
       ctx,
@@ -3652,12 +3825,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       if (args === "--undo") await undoSection(ctx);
       else if (agent) letAgentPickSection(agent[1]?.trim() ?? "", ctx);
       else await pickSection(args, ctx);
-    } else if (
-      sectionJob.state === "review" &&
-      sectionJob.summary &&
-      !args.startsWith("--")
-    ) {
-      await confirmSection(sectionJob, sectionJob.summary);
+    } else if (sectionJob.state === "review" && !args.startsWith("--")) {
+      await confirmSections(sectionJob);
     } else {
       const progress = {
         picking: "The agent is still picking a section.",

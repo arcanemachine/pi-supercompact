@@ -84,14 +84,16 @@ function createHarness(
     /** Adds messages before the three requests. */
     prepareSession?: (session: SessionManager) => void;
     navigationCancelled?: boolean;
+    /** Makes the first and the third answer long enough to be compacted. */
+    padding?: string;
   } = {},
 ) {
   const session = SessionManager.inMemory("/workspace/test-project");
   options.prepareSession?.(session);
   for (const [question, answer] of [
-    ["first request", "first answer"],
+    ["first request", `first answer${options.padding ?? ""}`],
     ["second request", `second answer: 80417 ${"details ".repeat(200)}`],
-    ["third request", "third answer"],
+    ["third request", `third answer${options.padding ?? ""}`],
   ]) {
     session.appendMessage({ role: "user", content: question, timestamp: 0 });
     session.appendMessage(assistant(answer));
@@ -105,7 +107,7 @@ function createHarness(
   disposeWidget = () => widget?.dispose?.();
   const appendUsage = vi.fn();
   const sendMessage = vi.fn((message: any, _options?: any) => {
-    if (message.customType !== "pi-supercompact:section-request") return;
+    if (!message.customType.startsWith("pi-supercompact:section-")) return;
     session.appendCustomMessageEntry(
       message.customType,
       message.content,
@@ -147,6 +149,8 @@ function createHarness(
   const replies = [...(options.replies ?? [WRITTEN, AGREED])];
   const keys = [...(options.keys ?? [HOME, DOWN, ENTER, ENTER])];
   const requests: any[] = [];
+  const callSectionTool = (sections?: any[], callId = "call") =>
+    sectionTool.execute(callId, { sections }, undefined, undefined, ctx);
   const choices = [...(options.choices ?? ["Yes"])];
   const ctx: any = {
     mode: options.mode ?? "tui",
@@ -224,15 +228,12 @@ function createHarness(
     requests,
     /** Can be changed between two sections. */
     keys,
+    callSectionTool,
     appendUsage,
     sendMessage,
     /** The agent calls the tool, and the session records that. */
     pickAsAgent: async (from: number, to: number, instructions?: string) => {
-      const result = await sectionTool.execute("call", {
-        from,
-        to,
-        instructions,
-      });
+      const result = await callSectionTool([{ from, to, instructions }]);
       session.appendMessage(assistant("I picked a part."));
       return result.content[0].text as string;
     },
@@ -263,6 +264,13 @@ function createHarness(
       for (const draft of result?.entries ?? []) {
         if (draft.type === "context_edit") {
           session.appendContextEdit(draft.targetId, draft.replacement);
+        } else if (draft.type === "custom_message") {
+          session.appendCustomMessageEntry(
+            draft.customType,
+            draft.content,
+            draft.display,
+            draft.details,
+          );
         } else session.appendCustomEntry(draft.customType, draft.data);
       }
       await new Promise((done) => setTimeout(done, 5));
@@ -904,7 +912,7 @@ describe("section command", () => {
       expect(harness.readWidget()).toBeUndefined();
       expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
         expect.stringContaining("no connection"),
-        "error",
+        "warning",
       );
     });
 
@@ -1034,9 +1042,8 @@ describe("section command", () => {
   describe("picked by the agent", () => {
     const PICKING =
       "The agent is picking a section (/supercompact abort to cancel)";
-    const NOT_ASKED =
-      "Only the user can start this, with /supercompact section --agent.";
-    const REQUEST = "Pick one part of this conversation";
+    const NOT_ASKED = "This needs the user's permission.";
+    const REQUEST = "Pick finished parts of this conversation";
 
     it("asks the agent with a numbered list, and compacts what it picks", async () => {
       const harness = createHarness();
@@ -1057,7 +1064,7 @@ describe("section command", () => {
       expect(harness.ctx.ui.custom).not.toHaveBeenCalled();
 
       expect(await harness.pickAsAgent(2, 2, "keep the secret")).toBe(
-        'Compacting 1 message + agent responses: "second request". It runs in the background and is applied by itself. Go on with your work meanwhile; do not wait for it.',
+        'Compacting "second request". It runs in the background and is applied by itself. Go on with your work meanwhile; do not wait for it.',
       );
       expect(harness.requests).toHaveLength(0);
       await harness.settle();
@@ -1101,7 +1108,7 @@ describe("section command", () => {
         timestamp: 0,
       });
       expect(await harness.pickAsAgent(3, 2)).toContain(
-        'Compacting 2 messages + agent responses: "second request" to "third request".',
+        'Compacting "second request" to "third request".',
       );
       await harness.settle();
 
@@ -1146,7 +1153,9 @@ describe("section command", () => {
       }
 
       expect(harness.readWidget()).toBe(PICKING);
-      expect(await harness.pickAsAgent(1, 3)).toContain("all messages");
+      expect(await harness.pickAsAgent(1, 3)).toContain(
+        '"first request" to "third request"',
+      );
     });
 
     it("refuses the tool unless the user asked, and a second pick", async () => {
@@ -1313,7 +1322,7 @@ describe("section command", () => {
   });
 
   describe("during a run", () => {
-    const GO_ON = "The section you picked is compacted";
+    const GO_ON = "The sections you picked are summarized";
 
     /** The agent picks the second request and goes on working. */
     async function pickDuringRun(
@@ -1349,16 +1358,26 @@ describe("section command", () => {
       expect(await harness.endTurn()).toBeUndefined();
     });
 
-    it("keeps what was sent as it was until the run is over", async () => {
-      const { harness, agent } = await pickDuringRun();
+    it("changes what was sent only once, when it is applied", async () => {
+      const agent = { idle: true };
+      const harness = createHarness({ idle: () => agent.idle });
+      await harness.run("section --agent the bug\n\nand then go on");
+      agent.idle = false;
+      await harness.pickAsAgent(2, 2);
       await harness.endTurn();
+      expect(harness.readSentContext()).toContain("Pick finished parts");
       await harness.endTurn();
-      expect(harness.readSentContext()).toContain("Pick one part");
 
+      const context = harness.readSentContext();
+      expect(context).not.toContain("Pick finished parts");
+      expect(context).toContain(
+        JSON.stringify(
+          "The user ran `/supercompact section --agent`.\n\nHint from the user: the bug\n\nand then go on\n\n(This list was used.)",
+        ),
+      );
       agent.idle = true;
       await harness.settle();
-
-      expect(harness.readSentContext()).not.toContain("Pick one part");
+      expect(harness.readSentContext()).toBe(context);
       // It was applied during the run, so the agent needs no message.
       expect(harness.sendMessage).toHaveBeenCalledOnce();
     });
@@ -1391,7 +1410,7 @@ describe("section command", () => {
         await harness.endTurn();
         expect(harness.readSentContext()).toContain(GO_ON);
         await harness.settle();
-        expect(harness.readSentContext()).not.toContain(GO_ON);
+        expect(harness.readSentContext()).toContain(GO_ON);
       },
     );
 
@@ -1451,6 +1470,338 @@ describe("section command", () => {
 
       await harness.endTurn();
       expect(harness.sendMessage).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("started by the agent", () => {
+    const GO_ON = "The sections you picked are summarized";
+    const ALLOWED = {
+      "pi-supercompact": {
+        agentRequestsAllowed: true,
+        agentRequestsRequireConfirmation: true,
+      },
+    };
+    const reply = (text: string) => `<summary>\n${text}\n</summary>`;
+
+    /** The agent is in a run, with enough recent work after the requests. */
+    async function startRun(
+      options: Parameters<typeof createHarness>[0] = {},
+      isAllowed = true,
+    ) {
+      const agent = { idle: true };
+      const harness = createHarness({
+        padding: " more".repeat(300),
+        ...options,
+        idle: () => agent.idle,
+      });
+      if (isAllowed) await harness.run("agent-driven-allow");
+      const { session } = harness;
+      session.appendMessage({ role: "user", content: "latest", timestamp: 0 });
+      session.appendMessage(assistant("recent work ".repeat(8000)));
+      agent.idle = false;
+      /** Calls the tool like Pi does it, with both messages in the session. */
+      const call = async (sections?: any[]) => {
+        const id = `call-${session.getEntries().length}`;
+        const toolCall = {
+          type: "toolCall" as const,
+          id,
+          name: "supercompact_section",
+          arguments: {},
+        };
+        session.appendMessage({
+          ...assistant(""),
+          content: [toolCall],
+          stopReason: "toolUse",
+        });
+        const { content } = await harness.callSectionTool(sections, id);
+        session.appendMessage({
+          role: "toolResult",
+          toolCallId: id,
+          toolName: toolCall.name,
+          content,
+          isError: false,
+          timestamp: 0,
+        });
+        return content[0].text as string;
+      };
+      return { harness, agent, call };
+    }
+
+    it("gets a list without the latest work, and compacts several parts at once", async () => {
+      const { harness, call } = await startRun({
+        replies: [reply("one"), reply("two"), AGREED, AGREED],
+      });
+
+      const list = await call();
+      expect(list).toMatch(
+        /\n1 {2}~\d+ {2}first request\n2 {2}~\d+ {2}second request\n3 {2}~\d+ {2}third request$/,
+      );
+      await harness.endTurn();
+      expect(
+        await call([
+          { from: 2, to: 2 },
+          { from: 1, to: 1, instructions: "keep the port" },
+        ]),
+      ).toContain('Compacting "first request"; "second request". It runs');
+      await harness.endTurn();
+
+      expect(harness.requests).toHaveLength(4);
+      expect(JSON.stringify(harness.requests[0].context)).toContain(
+        "keep the port",
+      );
+      expect(JSON.stringify(harness.requests[1].context)).not.toContain(
+        "keep the port",
+      );
+      const result = await harness.endTurn();
+      expect(result.continue).toBeUndefined();
+      const context = harness.readContext();
+      for (const text of [
+        "one",
+        "two",
+        "third answer",
+        "(This list was used.)",
+      ]) {
+        expect(context).toContain(text);
+      }
+      for (const text of ["first answer", "second answer", "Each number is"]) {
+        expect(context).not.toContain(text);
+      }
+      expect(harness.ctx.navigateTree).not.toHaveBeenCalled();
+      expect(harness.sendMessage).not.toHaveBeenCalled();
+      expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
+        "2 sections compacted. The agent now sees the summaries.",
+        "info",
+      );
+    });
+
+    it("shows how many parts are ready", async () => {
+      const seen: (string | undefined)[] = [];
+      const { harness, call } = await startRun({
+        replies: [reply("one"), reply("two"), AGREED, AGREED],
+      });
+      harness.ctx.ui.setWidget.mockImplementation((_: string, content: any) => {
+        if (typeof content !== "function") return;
+        const widget = content(
+          { requestRender: () => {} },
+          { fg: (_: string, text: string) => text },
+        );
+        seen.push(widget.render(200).join("").trim());
+        widget.dispose();
+      });
+      await call();
+      await call([
+        { from: 1, to: 1 },
+        { from: 2, to: 2 },
+      ]);
+      await harness.endTurn();
+
+      expect(seen.join("\n")).toContain("Compacting 2 sections: 1 of 2 ready…");
+    });
+
+    it("leaves a part as it is when it fails or stays disputed, and says so", async () => {
+      let count = 0;
+      const { harness, call } = await startRun({
+        replies: [reply("one"), reply("three"), AGREED, AGREED],
+        onRequest: () => {
+          count += 1;
+          if (count === 2) throw new Error("no connection.");
+        },
+      });
+      await call();
+      await call([1, 2, 3].map((number) => ({ from: number, to: number })));
+      await harness.endTurn();
+
+      expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
+        'The section "second request" was not compacted: no connection.',
+        "warning",
+      );
+      await harness.endTurn();
+      const context = harness.readContext();
+      for (const text of ["one", "second answer", "three"]) {
+        expect(context).toContain(text);
+      }
+    });
+
+    it("does not ask the user about a disputed summary or a review", async () => {
+      const { harness, call } = await startRun({
+        replies: NEVER_AGREED,
+        settings: REVIEW,
+      });
+      await call();
+      await call([{ from: 2, to: 2 }]);
+      await harness.endTurn();
+
+      expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
+        "The section was not compacted: the writer and the checker did not agree on the summary.",
+        "warning",
+      );
+      expect(harness.readWidget()).toBeUndefined();
+      expect(harness.readContext()).toContain("second answer");
+      expect(harness.readContext()).not.toContain("(This list was used.)");
+
+      const other = await startRun({ settings: REVIEW });
+      await other.call();
+      await other.call([{ from: 2, to: 2 }]);
+      await other.harness.endTurn();
+      await other.harness.endTurn();
+      expect(other.harness.readContext()).toContain("the secret is 80417");
+    });
+
+    it("goes on in the same run when the last step applies it", async () => {
+      const { harness, agent, call } = await startRun();
+      await call();
+      await call([{ from: 2, to: 2 }]);
+      await harness.endTurn();
+
+      const result = await harness.endTurn({ toolResults: [] });
+
+      expect(result.continue).toBe(true);
+      expect(harness.readContext()).toContain("the secret is 80417");
+      expect(harness.readSentContext()).toContain(GO_ON);
+      expect(harness.sendMessage).not.toHaveBeenCalled();
+      agent.idle = true;
+      await harness.settle();
+      expect(harness.readSentContext()).toContain(GO_ON);
+    });
+
+    it("starts a turn once when the agent has stopped, also if that turn fails", async () => {
+      const { harness, agent, call } = await startRun({
+        onRequest: () => {
+          agent.idle = true;
+        },
+      });
+      await call();
+      await call([{ from: 2, to: 2 }]);
+      await harness.endTurn();
+
+      expect(harness.sendMessage).toHaveBeenCalledOnce();
+      expect(harness.sendMessage.mock.calls[0][0].content).toContain(GO_ON);
+      expect(harness.readContext()).toContain("second answer");
+      await harness.endTurn({ outcome: "error", toolResults: [] });
+      await harness.settle();
+      expect(harness.sendMessage).toHaveBeenCalledOnce();
+
+      const result = await harness.endTurn({ toolResults: [] });
+
+      expect(result.continue).toBeUndefined();
+      expect(harness.readContext()).toContain("the secret is 80417");
+    });
+
+    it("brings back one of several parts", async () => {
+      const { harness, agent, call } = await startRun({
+        replies: [reply("one"), reply("two"), AGREED, AGREED],
+      });
+      await call();
+      await call([
+        { from: 1, to: 1 },
+        { from: 2, to: 2 },
+      ]);
+      await harness.endTurn();
+      await harness.endTurn();
+      agent.idle = true;
+
+      await harness.run("section --undo");
+
+      const context = harness.readContext();
+      expect(context).toContain("second answer");
+      expect(context).not.toContain("first answer");
+      expect(context).toContain("(This list was used.)");
+    });
+
+    it("needs the user's permission, and uses up a single one with the parts", async () => {
+      const { harness, agent, call } = await startRun({}, false);
+      await expect(call()).rejects.toThrow("needs the user's permission");
+
+      agent.idle = true;
+      await harness.run("agent-driven-allow-once");
+      agent.idle = false;
+      await call();
+      await call();
+      await call([{ from: 2, to: 2 }]);
+      await expect(call()).rejects.toThrow("already being compacted");
+      await harness.endTurn();
+      await harness.endTurn();
+
+      expect(harness.readContext()).toContain("the secret is 80417");
+      await expect(call()).rejects.toThrow("needs the user's permission");
+    });
+
+    it("is not allowed by the permission that asks first", async () => {
+      const { call } = await startRun({ settings: ALLOWED }, false);
+      await expect(call()).rejects.toThrow("needs the user's permission");
+    });
+
+    it("refuses parts without a current list, and parts that overlap", async () => {
+      const { harness, call } = await startRun();
+      const part = [{ from: 1, to: 2 }];
+      await expect(call(part)).rejects.toThrow("no current list");
+
+      await call();
+      await expect(call([...part, { from: 2, to: 3 }])).rejects.toThrow(
+        "overlap",
+      );
+      harness.emit("session_compact");
+      await expect(call(part)).rejects.toThrow("no current list");
+
+      await call();
+      harness.emit("session_shutdown");
+      await harness.run("agent-driven-allow");
+      await expect(call(part)).rejects.toThrow("no current list");
+    });
+
+    it("forgets the list of the command when the user aborts", async () => {
+      const { harness, agent, call } = await startRun();
+      agent.idle = true;
+      await harness.run("section --agent");
+      const list = harness.sendMessage.mock.calls[0][0].content;
+      expect(list).toContain("4  ");
+      // Asking again gives the same one, with the latest work.
+      expect(await call()).toContain("\n4  ");
+
+      await harness.run("abort");
+
+      await expect(call([{ from: 4, to: 4 }])).rejects.toThrow(
+        "no current list",
+      );
+    });
+
+    it("lets the user review each part that the command led to", async () => {
+      const { harness, agent } = await startRun({
+        settings: REVIEW,
+        replies: [reply("one"), reply("two"), AGREED, AGREED],
+        choices: ["Yes", undefined, "Yes", "Discard the summary"] as string[],
+      });
+      agent.idle = true;
+      await harness.run("section --agent");
+      await harness.callSectionTool([
+        { from: 1, to: 1 },
+        { from: 2, to: 2 },
+      ]);
+      await harness.settle();
+      const context = harness.readContext();
+
+      await harness.run();
+      expect(harness.ctx.ui.select).toHaveBeenCalledTimes(2);
+      expect(harness.readContext()).toBe(context);
+
+      await harness.run();
+      expect(harness.ctx.ui.select).toHaveBeenCalledTimes(4);
+      expect(harness.readContext()).not.toContain("first answer");
+      expect(harness.readContext()).toContain("second answer");
+      expect(harness.readWidget()).toBeUndefined();
+    });
+
+    it("works without a terminal interface", async () => {
+      const { harness, call } = await startRun({ mode: "json" });
+      harness.ctx.hasUI = false;
+      harness.ctx.ui.setWidget.mockClear();
+      await call();
+      await call([{ from: 2, to: 2 }]);
+      await harness.endTurn();
+      await harness.endTurn();
+
+      expect(harness.readContext()).toContain("the secret is 80417");
+      expect(harness.ctx.ui.setWidget).not.toHaveBeenCalled();
     });
   });
 

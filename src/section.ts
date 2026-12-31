@@ -294,11 +294,29 @@ export function buildSectionChange(
   };
 }
 
+/** Changes that count together, with edits that belong to none of them. */
+export interface SectionChanges {
+  changes: SectionChange[];
+  extraEdits?: SectionEdit[];
+}
+
+const collectEdits = ({ changes, extraEdits = [] }: SectionChanges) => [
+  ...changes.flatMap(({ edits }) => edits),
+  ...extraEdits,
+];
+
 /** For a `turn_end` handler, which cannot write to the session itself. */
-export function toDrafts({ edits, markerType, marker }: SectionChange) {
+export function toDrafts(all: SectionChanges) {
   return [
-    ...edits.map((edit) => ({ type: "context_edit" as const, ...edit })),
-    { type: "custom" as const, customType: markerType, data: marker },
+    ...collectEdits(all).map((edit) => ({
+      type: "context_edit" as const,
+      ...edit,
+    })),
+    ...all.changes.map(({ markerType, marker }) => ({
+      type: "custom" as const,
+      customType: markerType,
+      data: marker,
+    })),
   ];
 }
 
@@ -306,17 +324,22 @@ export function toDrafts({ edits, markerType, marker }: SectionChange) {
  * Write the edits, but leave the conversation where it was. They count once the
  * session navigates to the returned entry, so a failure before that changes nothing.
  */
-export function writeSectionChange(
+export function writeSectionChanges(
   editor: SectionEditor,
-  { edits, markerType, marker }: SectionChange,
+  all: SectionChanges,
 ): string {
   const leafId = editor.getLeafId();
   if (!leafId) throw new Error("The session is empty.");
   try {
-    for (const { targetId, replacement } of edits) {
+    for (const { targetId, replacement } of collectEdits(all)) {
       editor.appendContextEdit(targetId, replacement);
     }
-    return editor.appendCustomEntry(markerType, marker);
+    const markerIds = all.changes.map(({ markerType, marker }) =>
+      editor.appendCustomEntry(markerType, marker),
+    );
+    const lastId = markerIds.at(-1);
+    if (!lastId) throw new Error("There is nothing to change.");
+    return lastId;
   } finally {
     editor.branch(leafId);
   }
