@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.10.0
+## 0.10.0 - 2026-12-31
 
 - Pick a section in either direction: mark a message, then move up or down to the other end. The title says how many messages are selected, and whether the agent's responses are included.
 - Tell the agent where to find the original messages of a compacted section in a saved session.
