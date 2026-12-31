@@ -21,8 +21,9 @@ const DECISION_REQUEST_TYPE = "pi-supercompact:decision-request";
 const SUMMARY_REQUEST_TYPE = "pi-supercompact:summary-request";
 const CONTEXT_MESSAGE_TYPE = "pi-supercompact:context";
 const CONTINUATION_OUTCOME_ENTRY_TYPE = "pi-supercompact:continuation-outcome";
-const SESSION_PERMISSION_ENTRY_TYPE = "pi-supercompact:session-permission";
-const SESSION_AUTOMATIC_ENTRY_TYPE = "pi-supercompact:session-automatic";
+const SESSION_CHOICES = Symbol.for(
+  "arcanemachine.pi-supercompact.session-choices",
+);
 const DECISION_TOOL_NAME = "record_supercompact_decision";
 const AGENT_TOOL_NAME = "supercompact";
 const SECTION_TOOL_NAME = "supercompact_section";
@@ -54,6 +55,7 @@ function settingsObject(config: string | undefined): unknown {
 }
 
 function createHarness(options: HarnessOptions = {}) {
+  delete (globalThis as any)[SESSION_CHOICES];
   const globalSettings = settingsObject(options.globalConfig) as any;
   // These tests are about the workflow around the summary, not its check.
   if (globalSettings && typeof globalSettings === "object") {
@@ -1333,10 +1335,6 @@ describe("session-only no-confirm permission", () => {
       globalConfig: '{"agentRequestsAllowed":false}',
     });
     await noConfirm.command().handler("agent-driven-allow", noConfirm.ctx);
-    expect(noConfirm.pi.appendEntry).toHaveBeenCalledWith(
-      SESSION_PERMISSION_ENTRY_TYPE,
-      { permission: "allowed-noconfirm" },
-    );
     noConfirm.handlers.get("session_start")?.(
       { reason: "reload" },
       noConfirm.ctx,
@@ -1376,19 +1374,13 @@ describe("session-only no-confirm permission", () => {
       undefined,
     );
 
-    const legacyConfirmation = createHarness({
-      globalConfig: '{"agentRequestsAllowed":true}',
-    });
-    legacyConfirmation.pi.appendEntry(SESSION_PERMISSION_ENTRY_TYPE, {
-      permission: "allowed",
-    });
-    legacyConfirmation.handlers.get("session_start")?.(
-      { reason: "reload" },
-      legacyConfirmation.ctx,
-    );
-    await expect(confirmPreparation(legacyConfirmation)).rejects.toThrow(
-      "explicitly denied",
-    );
+    // A choice does not come back when its session is opened again later.
+    const start = (reason: string) =>
+      denied.handlers.get("session_start")?.({ reason }, denied.ctx);
+    start("resume");
+    start("reload");
+    await confirmPreparation(denied);
+    expect(denied.pi.appendEntry).not.toHaveBeenCalled();
   });
 
   it("prepared run never opens a confirmation dialog", async () => {
@@ -3459,10 +3451,6 @@ describe("automatic supercompact", () => {
       .handler("auto-disable", disabledBySession.ctx);
     disabledBySession.triggerTurnEnd();
     expect(disabledBySession.messages(DECISION_REQUEST_TYPE)).toHaveLength(0);
-    expect(disabledBySession.pi.appendEntry).toHaveBeenCalledWith(
-      SESSION_AUTOMATIC_ENTRY_TYPE,
-      { enabled: false },
-    );
 
     const enabledBySession = createHarness({
       flags: { "no-supercompact-auto": true },
@@ -3485,10 +3473,6 @@ describe("automatic supercompact", () => {
     });
     enabledBySession.triggerTurnEnd();
     expect(enabledBySession.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(1);
-    expect(enabledBySession.pi.appendEntry).toHaveBeenCalledWith(
-      SESSION_AUTOMATIC_ENTRY_TYPE,
-      { enabled: true },
-    );
   });
 
   it("hides and shows the footer status", async () => {

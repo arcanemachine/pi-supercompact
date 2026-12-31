@@ -79,9 +79,9 @@ const DECISION_REQUEST_TYPE = "pi-supercompact:decision-request";
 const SUMMARY_REQUEST_TYPE = "pi-supercompact:summary-request";
 const CONTEXT_MESSAGE_TYPE = "pi-supercompact:context";
 const CONTINUATION_OUTCOME_ENTRY_TYPE = "pi-supercompact:continuation-outcome";
-const SESSION_PERMISSION_ENTRY_TYPE = "pi-supercompact:session-permission";
-const SESSION_AUTOMATIC_ENTRY_TYPE = "pi-supercompact:session-automatic";
-const SESSION_STATUS_ENTRY_TYPE = "pi-supercompact:session-status";
+const SESSION_CHOICES = Symbol.for(
+  "arcanemachine.pi-supercompact.session-choices",
+);
 const SECTION_REQUEST_TYPE = "pi-supercompact:section-request";
 const SECTION_GO_ON_TYPE = "pi-supercompact:section-go-on";
 const PERMISSION_TYPE = "pi-supercompact:permission";
@@ -208,16 +208,15 @@ type SessionPermissionOverride = "allowed-noconfirm" | "denied";
 /** What the agent is told that it may do. */
 type ToldPermission = "allowed" | "once" | "confirm" | "denied";
 
-interface SessionPermissionEntryData {
-  permission: SessionPermissionOverride;
+/** What the user chose with a command. It counts before flags and settings. */
+interface SessionChoices {
+  permission?: SessionPermissionOverride;
+  automatic?: boolean;
+  showStatus?: boolean;
 }
 
-type SessionAutomaticOverride = boolean;
-
-/** A switch that the user set for this session. */
-interface SessionSwitchEntryData {
-  enabled: boolean;
-}
+/** Here, the choices survive `/reload`, but do not come back with an old session. */
+const memory = globalThis as { [SESSION_CHOICES]?: SessionChoices };
 
 type PreparationOrigin = "explicit" | "automatic";
 
@@ -1141,9 +1140,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     prepareAtPercent: DEFAULT_PREPARE_AT_PERCENT,
     forceAtPercent: DEFAULT_FORCE_AT_PERCENT,
   };
-  let sessionPermissionOverride: SessionPermissionOverride | undefined;
-  let sessionAutomaticOverride: SessionAutomaticOverride | undefined;
-  let sessionShowStatus: boolean | undefined;
+  let choices: SessionChoices = (memory[SESSION_CHOICES] ??= {});
   let softThresholdAttempted = false;
   let forceThresholdAttempted = false;
   let preparationGrant: PreparationGrant | undefined;
@@ -1203,7 +1200,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     pi.getFlag("supercompact-agent-allow") === true;
 
   const effectivePermission = (): AgentPermission =>
-    sessionPermissionOverride ??
+    choices.permission ??
     (isAllowedByFlag() ? "allowed-noconfirm" : configuredPermission);
 
   /**
@@ -1283,16 +1280,14 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   };
 
   const automaticEnabled = (): boolean =>
-    sessionAutomaticOverride ??
-    cliAutomaticOverride() ??
-    configuredAutomatic.enabled;
+    choices.automatic ?? cliAutomaticOverride() ?? configuredAutomatic.enabled;
 
   const resetAutomaticThresholds = (): void => {
     softThresholdAttempted = false;
     forceThresholdAttempted = false;
   };
 
-  const statusIsShown = (): boolean => sessionShowStatus ?? showStatus;
+  const statusIsShown = (): boolean => choices.showStatus ?? showStatus;
 
   /** Runs after every change of a supercompaction's state. */
   const updateStatus = (ctx: ExtensionContext): void => {
@@ -1307,64 +1302,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
           : oneShotNoConfirmGrant
             ? "Supercompact: agent-driven-allow-once 🗜️ "
             : effectivePermission() === "allowed-noconfirm" &&
-                (sessionPermissionOverride || isAllowedByFlag())
+                (choices.permission || isAllowedByFlag())
               ? "Supercompact: agent-driven-allow 🗜️ "
               : undefined;
     ctx.ui.setStatus(STATUS_KEY, statusIsShown() ? status : undefined);
-  };
-
-  const persistSessionPermissionOverride = (): void => {
-    if (!sessionPermissionOverride) return;
-    pi.appendEntry<SessionPermissionEntryData>(SESSION_PERMISSION_ENTRY_TYPE, {
-      permission: sessionPermissionOverride,
-    });
-  };
-
-  const persistSessionAutomaticOverride = (): void => {
-    if (sessionAutomaticOverride === undefined) return;
-    pi.appendEntry<SessionSwitchEntryData>(SESSION_AUTOMATIC_ENTRY_TYPE, {
-      enabled: sessionAutomaticOverride,
-    });
-  };
-
-  const restoreSessionPermissionOverride = (
-    ctx: ExtensionContext,
-  ): SessionPermissionOverride | undefined => {
-    const branch = ctx.sessionManager.getBranch();
-    for (let index = branch.length - 1; index >= 0; index -= 1) {
-      const entry = branch[index];
-      if (
-        entry?.type !== "custom" ||
-        entry.customType !== SESSION_PERMISSION_ENTRY_TYPE
-      ) {
-        continue;
-      }
-
-      if (!isRecord(entry.data)) return "denied";
-      const permission = entry.data.permission;
-      return permission === "allowed-noconfirm" || permission === "denied"
-        ? permission
-        : "denied";
-    }
-    return undefined;
-  };
-
-  const restoreSessionSwitch = (
-    ctx: ExtensionContext,
-    entryType: string,
-  ): boolean | undefined => {
-    const branch = ctx.sessionManager.getBranch();
-    for (let index = branch.length - 1; index >= 0; index -= 1) {
-      const entry = branch[index];
-      if (entry?.type !== "custom" || entry.customType !== entryType) {
-        continue;
-      }
-      if (!isRecord(entry.data) || typeof entry.data.enabled !== "boolean") {
-        return undefined;
-      }
-      return entry.data.enabled;
-    }
-    return undefined;
   };
 
   const unavailableTools = (toolNames: string[]): string[] => {
@@ -1913,7 +1854,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
             : "prepared-no-confirm",
       };
     }
-    if (sessionPermissionOverride === "allowed-noconfirm") {
+    if (choices.permission === "allowed-noconfirm") {
       return {
         permission: "allowed-noconfirm",
         noConfirmAuthorization: "session-no-confirm",
@@ -2031,7 +1972,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       const authorization = resolveAuthorization();
       if (authorization.permission === "denied") {
         throw new Error(
-          sessionPermissionOverride === "denied"
+          choices.permission === "denied"
             ? "The user explicitly denied agent-driven supercompaction requests for this live session. Only the user can reauthorize with /supercompact run, /supercompact agent-driven-allow, or /supercompact agent-driven-allow-once. Do not retry automatically; wait for the user."
             : "Agent-driven supercompaction is not authorized. The user must run /supercompact run for a prepared one-off request, /supercompact agent-driven-allow for live-session permission, or /supercompact agent-driven-allow-once for one request. Do not retry automatically; wait for the user.",
         );
@@ -2283,19 +2224,15 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     },
   });
 
-  const setAutomaticMode = (
-    enabled: SessionAutomaticOverride,
-    ctx: ExtensionContext,
-  ): void => {
-    if (sessionAutomaticOverride === enabled) {
+  const setAutomaticMode = (enabled: boolean, ctx: ExtensionContext): void => {
+    if (choices.automatic === enabled) {
       notify(
         ctx,
         `Automatic supercompact is already ${enabled ? "enabled" : "disabled"} for this live session.`,
       );
       return;
     }
-    sessionAutomaticOverride = enabled;
-    persistSessionAutomaticOverride();
+    choices.automatic = enabled;
     notify(
       ctx,
       `Automatic supercompact is ${enabled ? "enabled" : "disabled"} for this live session.`,
@@ -2303,10 +2240,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   };
 
   const setStatusShown = (shown: boolean, ctx: ExtensionContext): void => {
-    sessionShowStatus = shown;
-    pi.appendEntry<SessionSwitchEntryData>(SESSION_STATUS_ENTRY_TYPE, {
-      enabled: shown,
-    });
+    choices.showStatus = shown;
     updateStatus(ctx);
     notify(
       ctx,
@@ -2344,18 +2278,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     confirmationAbortController = undefined;
     confirmationRevoked = false;
     abortedConfirmationIds.clear();
-    sessionPermissionOverride =
-      event.reason === "reload"
-        ? restoreSessionPermissionOverride(ctx)
-        : undefined;
-    sessionAutomaticOverride =
-      event.reason === "reload"
-        ? restoreSessionSwitch(ctx, SESSION_AUTOMATIC_ENTRY_TYPE)
-        : undefined;
-    sessionShowStatus =
-      event.reason === "reload"
-        ? restoreSessionSwitch(ctx, SESSION_STATUS_ENTRY_TYPE)
-        : undefined;
+    if (event.reason !== "reload") memory[SESSION_CHOICES] = {};
+    choices = memory[SESSION_CHOICES] ??= {};
     resetAutomaticThresholds();
     applyConfiguredPolicy(ctx);
     if (
@@ -2396,9 +2320,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     confirmationAbortController = undefined;
     confirmationRevoked = false;
     abortedConfirmationIds.clear();
-    sessionPermissionOverride = undefined;
-    sessionAutomaticOverride = undefined;
-    sessionShowStatus = undefined;
+    choices = {};
     resetAutomaticThresholds();
     applyConfiguredPolicy(ctx);
     updateStatus(ctx);
@@ -3071,9 +2993,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
   const allowAgentRequests = (ctx: ExtensionContext): void => {
     supersedeOneShotNoConfirmGrant(ctx);
-    const alreadyAllowed = sessionPermissionOverride === "allowed-noconfirm";
-    sessionPermissionOverride = "allowed-noconfirm";
-    if (!alreadyAllowed) persistSessionPermissionOverride();
+    const alreadyAllowed = choices.permission === "allowed-noconfirm";
+    choices.permission = "allowed-noconfirm";
     updateStatus(ctx);
     notifyPermission(
       ctx,
@@ -3118,15 +3039,14 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   };
 
   const denyAgentRequests = (ctx: ExtensionContext): void => {
-    const permissionWasDenied = sessionPermissionOverride === "denied";
+    const permissionWasDenied = choices.permission === "denied";
     const canceledOneShotPermission = clearOneShotNoConfirmGrant(ctx);
     const wasAlreadyDenied =
       permissionWasDenied &&
       !preparationGrant &&
       !confirmationId &&
       !canceledOneShotPermission;
-    sessionPermissionOverride = "denied";
-    if (!permissionWasDenied) persistSessionPermissionOverride();
+    choices.permission = "denied";
 
     const canceledConfirmation = cancelPendingConfirmation();
     const canceledPreparation = Boolean(
