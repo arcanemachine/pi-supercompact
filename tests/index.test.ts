@@ -1714,7 +1714,7 @@ describe("preparation", () => {
     expect(harness.activeTools()).toContain(AGENT_TOOL_NAME);
     expect(harness.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
-      "Supercompact: preparing 🗜️ ",
+      "Supercompact: Preparing... 🗜️ ",
     );
   });
 
@@ -2012,7 +2012,7 @@ describe("final confirmation", () => {
     const first = confirmPreparation(harness);
     expect(harness.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
-      "Supercompact: awaiting confirmation 🗜️ ",
+      "Supercompact: Awaiting confirmation 🗜️ ",
     );
     await expect(confirmPreparation(harness)).rejects.toThrow(
       "already awaiting the user's response",
@@ -2578,7 +2578,7 @@ describe("preserved workflow regressions", () => {
     await beginPreparation(prepared);
     await confirmPreparation(prepared);
     expect(prepared.ctx.ui.notify).not.toHaveBeenCalledWith(
-      "Creating super-summary.",
+      "Creating super-summary...",
       "info",
     );
 
@@ -2752,7 +2752,7 @@ describe("preserved workflow regressions", () => {
       const ready = await captured();
       expect(ready.shown("## Sta", true)).toBe("");
       expect(ready.ctx.ui.setWorkingMessage).toHaveBeenCalledWith(
-        "Compacting…",
+        "Compacting...",
       );
       expect(ready.shown(`${summary}\n`)).toBe("");
       expect(ready.shown("Earlier reply")).toBe("Earlier reply");

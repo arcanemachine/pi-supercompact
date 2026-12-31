@@ -199,7 +199,7 @@ These commands update or arm session-local permission and never write configurat
 
 Supercompact writes one summary instead of two: Pi uses it directly while still dropping older messages and keeping recent ones. If that summary looks incomplete (missing a `Next action` section), Pi writes its own summary as well. In saved sessions, the full earlier conversation remains on disk and the agent is told where to search it if a detail is missing. Plain `/compact` and Pi's automatic compaction are unchanged.
 
-While the summary is written, the chat shows Pi's spinner with `Compacting…` instead of the text. Afterwards, the summary is in Pi's `[compaction]` row, which opens and closes with `Ctrl+O`. If the summary reply is aborted or fails, compaction fails, or Pi writes its own summary, the full text shows in the chat instead.
+While the summary is written, the chat shows Pi's spinner with `Compacting...` instead of the text. Afterwards, the summary is in Pi's `[compaction]` row, which opens and closes with `Ctrl+O`. If the summary reply is aborted or fails, compaction fails, or Pi writes its own summary, the full text shows in the chat instead.
 
 ## Configuration
 
@@ -334,8 +334,8 @@ When Pi is idle, preparation, decision, and summary messages trigger immediate s
 
 Operational status text is shown while the extension is preparing or awaiting configured confirmation:
 
-- `Supercompact: preparing 🗜️ `
-- `Supercompact: awaiting confirmation 🗜️ `
+- `Supercompact: Preparing... 🗜️ `
+- `Supercompact: Awaiting confirmation 🗜️ `
 
 Explicit live-session permission and an armed one-shot grant add one of these status items:
 

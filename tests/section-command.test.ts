@@ -621,10 +621,10 @@ describe("section command", () => {
 
     expect(steps).toEqual([
       expect.stringMatching(
-        /^\S Compacting section: writing the summary… \(\/supercompact abort to cancel\)$/,
+        /^\S Compacting section: Writing the summary\.\.\. \(\/supercompact abort to cancel\)$/,
       ),
       expect.stringMatching(
-        /^\S Compacting section: checking the summary \(round 1 of up to 3\)/,
+        /^\S Compacting section: Checking the summary \(round 1 of up to 3\)/,
       ),
     ]);
     expect(harness.readWidget()).toBeUndefined();
@@ -657,7 +657,7 @@ describe("section command", () => {
       const { harness, agent, context } = await summarizeWhileBusy();
       expect(harness.readContext()).toBe(context);
       expect(harness.readWidget()).toContain(
-        "waiting for the agent's next step",
+        "Waiting for the agent's next step",
       );
 
       agent.idle = true;
@@ -679,7 +679,7 @@ describe("section command", () => {
 
       expect(harness.readContext()).toBe(context);
       expect(harness.readWidget()).toContain(
-        "waiting for the agent's next step",
+        "Waiting for the agent's next step",
       );
 
       agent.idle = true;
@@ -741,7 +741,7 @@ describe("section command", () => {
       });
       await harness.settle();
       expect(harness.readWidget()).toContain(
-        "waiting for the agent's next step",
+        "Waiting for the agent's next step",
       );
 
       agent.idle = true;
@@ -781,7 +781,7 @@ describe("section command", () => {
     await harness.summarize();
 
     expect(harness.readContext()).toBe(context);
-    expect(harness.readWidget()).toContain("waiting for the agent's next step");
+    expect(harness.readWidget()).toContain("Waiting for the agent's next step");
 
     await harness.run("agent-driven-deny");
     await new Promise((done) => setTimeout(done, 5));
@@ -1346,7 +1346,7 @@ describe("section command", () => {
       expect(await harness.endTurn()).toBeUndefined();
       expect(harness.requests).toHaveLength(2);
       expect(harness.readWidget()).toContain(
-        "waiting for the agent's next step",
+        "Waiting for the agent's next step",
       );
       const other = { type: "custom", customType: "x:other", data: {} };
       const result = await harness.endTurn({ entries: [other] });
@@ -1598,7 +1598,9 @@ describe("section command", () => {
       ]);
       await harness.endTurn();
 
-      expect(seen.join("\n")).toContain("Compacting 2 sections: 1 of 2 ready…");
+      expect(seen.join("\n")).toContain(
+        "Compacting 2 sections: 1 of 2 ready...",
+      );
     });
 
     it("leaves a part as it is when it fails or stays disputed, and says so", async () => {

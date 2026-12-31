@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.3 - 2026-12-31
+
+- Consistent status texts: a capital letter after the label, and `...` for what is in progress, such as `Supercompact: Preparing... 🗜️`.
+
 ## 0.18.2 - 2026-12-31
 
 - After compacting sections by itself, an agent with nothing left to do repeats what it needs from you, or how things stand, instead of only saying that there is nothing to do.

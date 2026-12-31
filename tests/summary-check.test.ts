@@ -421,7 +421,7 @@ describe("check of a full summary", () => {
       });
       await harness.force(args);
       expect(harness.readWidget()).toMatch(
-        /^\S Supercompacting: checking the summary \(round 1 of up to 3\)… \(\/supercompact abort to cancel\)$/,
+        /^\S Supercompacting: Checking the summary \(round 1 of up to 3\)\.\.\. \(\/supercompact abort to cancel\)$/,
       );
       const finishCheck = async () => {
         answer();

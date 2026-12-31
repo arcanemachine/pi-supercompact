@@ -1296,9 +1296,9 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     if (!ctx.hasUI) return;
     const status =
       confirmationId && !confirmationRevoked
-        ? "Supercompact: awaiting confirmation 🗜️ "
+        ? "Supercompact: Awaiting confirmation 🗜️ "
         : preparationGrant && !preparationGrant.consumed
-          ? "Supercompact: preparing 🗜️ "
+          ? "Supercompact: Preparing... 🗜️ "
           : oneShotNoConfirmGrant
             ? "Supercompact: agent-driven-allow-once 🗜️ "
             : effectivePermission() === "allowed-noconfirm" &&
@@ -1694,7 +1694,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const id = request.id;
     request.phase = "queued-summary";
     request.currentBatchValid = false;
-    notify(ctx, "Creating super-summary.");
+    notify(ctx, "Creating super-summary...");
 
     try {
       pi.sendMessage(
@@ -1942,7 +1942,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         oneShotNoConfirmGrant = undefined;
         updateStatus(ctx);
       }
-      showSectionProgress(sectionJob, "waiting for the agent's next step");
+      showSectionProgress(sectionJob, "Waiting for the agent's next step");
       const names = sectionJob.parts.map((part) => describePart(source, part));
       return reply(
         `Compacting ${names.join("; ")}. It runs in the background and is applied by itself. Go on with your work meanwhile; do not wait for it.`,
@@ -2614,7 +2614,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       requestIdFromDetails(event.message.details) === request.id
     ) {
       request.phase = "awaiting-summary";
-      setWorkingMessage(ctx, "Compacting…");
+      setWorkingMessage(ctx, "Compacting...");
       return;
     }
 
@@ -3144,7 +3144,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         tui,
         (part) => theme.fg("accent", part),
         (part) => theme.fg("muted", part),
-        `${text}… (/supercompact abort to cancel)`,
+        `${text}... (/supercompact abort to cancel)`,
       );
       return {
         // Pi already puts an empty line above a widget.
@@ -3359,11 +3359,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         hasNextAction: (text) => nextActionSection(text) !== undefined,
         onProgress: (step) => {
           if (controller.signal.aborted || !ctx.hasUI) return;
-          showProgress(
-            ctx,
-            CHECK_WIDGET_KEY,
-            `Supercompacting: ${step[0].toLowerCase()}${step.slice(1)}`,
-          );
+          showProgress(ctx, CHECK_WIDGET_KEY, `Supercompacting: ${step}`);
         },
         onDraft: (text) => {
           current.checkedSummary = text;
@@ -3543,7 +3539,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const { ctx, commandCtx } = job;
     const wait = () => {
       job.state = "waiting";
-      showSectionProgress(job, "waiting for the agent's next step");
+      showSectionProgress(job, "Waiting for the agent's next step");
     };
     if (!ctx.isIdle() || supercompactionIsActive()) {
       wait();
@@ -3682,7 +3678,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         side.ask,
         (step) => {
           if (sectionJob !== job || parts.length > 1) return;
-          showSectionProgress(job, `${step[0].toLowerCase()}${step.slice(1)}`);
+          showSectionProgress(job, step);
         },
       );
       if (sectionJob !== job) return undefined;
