@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 - 2026-12-31
 
 - Check the summary of a full supercompaction against the conversation before it is used, as for sections. If you write something meanwhile, supercompaction starts over after the agent's reply. Set `checkSummary` to `false` to turn the check off.
 - Accept a summary whose next action is a list item or a label instead of a heading. Pi's own summary was used in its place.
