@@ -50,11 +50,14 @@ pi -e ./src/index.ts
 /supercompact abort
 /supercompact auto-enable
 /supercompact auto-disable
+/supercompact status [show|hide]
 ```
 
 `/supercompact` opens a menu with preparation, force, section compaction, automatic-supercompact controls, agent-driven permission controls, and abort. Preparation and force open a multiline editor for optional context. The menu's permission choices are the same no-dialog allow, one-shot allow, and deny controls exposed by the command forms.
 
 Automatic controls affect only percentage-triggered work. Agent-driven controls grant permission for the public tool to request compaction. Continuation flags apply only to explicit textual `run` and `force` commands; automatic and agent-driven workflows keep their existing continuation safeguards. Neither control grants the other.
+
+`/supercompact status hide` hides the footer status, such as `Supercompact: agent-driven-allow`, and `status show` brings it back. `/supercompact status` toggles it. The choice lasts for the live session, also after `/reload`. For a permanent default, set [`showStatus`](#configuration).
 
 ### Automatic supercompact
 
@@ -213,7 +216,8 @@ Persistent request permission, optional confirmation, and automatic supercompact
       "forceAtPercent": 90
     },
     "reviewSections": false,
-    "checkSummary": true
+    "checkSummary": true,
+    "showStatus": true
   }
 }
 ```
@@ -229,6 +233,7 @@ settings are ignored for untrusted projects.
 - `automatic` is optional. It enables automatic supercompact only when `enabled` is `true`. `prepareAtPercent` and `forceAtPercent` default to 80 and 90 when omitted. They must be finite percentages above 0 and below 100, with `prepareAtPercent` below `forceAtPercent`.
 - `reviewSections` defaults to `false`. Set it to `true` to confirm each summary of `/supercompact section` before it replaces anything. It does not apply to sections that the agent starts by itself.
 - `checkSummary` defaults to `true`. Set it to `false` to use the summary of a full supercompaction as the agent wrote it. Summaries of sections are always checked.
+- `showStatus` defaults to `true`. Set it to `false` to hide the footer status.
 
 For one Pi process, `--supercompact-auto` enables automatic supercompact and `--no-supercompact-auto` disables it. If both are supplied, the negative flag wins. Live `/supercompact auto-enable` or `/supercompact auto-disable` settings override flags; flags override trusted project or global configuration. These controls affect automatic triggering only, not the extension's tools or manual `/supercompact` commands.
 

@@ -642,7 +642,7 @@ describe("commands and menu", () => {
     }
     expect(harness.pi.sendMessage).not.toHaveBeenCalled();
     expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | section --agent [hint] | section --undo | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]",
+      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | section --agent [hint] | section --undo | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | status [show|hide] | abort]",
       "error",
     );
   });
@@ -693,6 +693,9 @@ describe("commands and menu", () => {
           "agent-driven-deny",
           "Deny agent requests and cancel pending supercompaction",
         ],
+        ["status", "status", "Show or hide the footer status"],
+        ["status show", "status show", "Show the footer status"],
+        ["status hide", "status hide", "Hide the footer status"],
         ["abort", "abort", "Cancel supercompaction"],
       ].map(([value, label, description]) => ({
         value,
@@ -766,7 +769,7 @@ describe("commands and menu", () => {
     }
     expect(harness.pi.sendMessage).not.toHaveBeenCalled();
     expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | section --agent [hint] | section --undo | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]",
+      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | section --agent [hint] | section --undo | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | status [show|hide] | abort]",
       "error",
     );
   });
@@ -814,6 +817,7 @@ describe("configuration and live-session permission", () => {
       },
       reviewSections: false,
       checkSummary: true,
+      showStatus: true,
     });
   });
 
@@ -843,6 +847,7 @@ describe("configuration and live-session permission", () => {
       },
       reviewSections: true,
       checkSummary: true,
+      showStatus: true,
     });
   });
 
@@ -892,6 +897,7 @@ describe("configuration and live-session permission", () => {
       },
       reviewSections: false,
       checkSummary: true,
+      showStatus: true,
     });
   });
 
@@ -3483,6 +3489,43 @@ describe("automatic supercompact", () => {
       SESSION_AUTOMATIC_ENTRY_TYPE,
       { enabled: true },
     );
+  });
+
+  it("hides and shows the footer status", async () => {
+    const harness = createHarness();
+    const status = () => harness.ctx.ui.setStatus.mock.calls.at(-1)?.[1];
+    const run = (args: string) => harness.command().handler(args, harness.ctx);
+    const start = (reason: string) =>
+      harness.handlers.get("session_start")?.({ reason }, harness.ctx);
+
+    await run("agent-driven-allow");
+    expect(status()).toContain("agent-driven-allow");
+    await run("status hide");
+    expect(status()).toBeUndefined();
+    await run("status");
+    expect(status()).toContain("agent-driven-allow");
+    await run("status");
+    expect(status()).toBeUndefined();
+    start("reload");
+    expect(status()).toBeUndefined();
+    await run("status show");
+    expect(status()).toContain("agent-driven-allow");
+
+    await run("status hide");
+    start("resume");
+    await run("agent-driven-allow");
+    expect(status()).toContain("agent-driven-allow");
+  });
+
+  it("hides the footer status by setting", async () => {
+    const harness = createHarness({
+      globalConfig: JSON.stringify({ showStatus: false }),
+    });
+    const { setStatus } = harness.ctx.ui;
+    await harness.command().handler("agent-driven-allow", harness.ctx);
+    expect(setStatus.mock.calls.at(-1)?.[1]).toBeUndefined();
+    await harness.command().handler("status show", harness.ctx);
+    expect(setStatus.mock.calls.at(-1)?.[1]).toContain("agent-driven-allow");
   });
 
   it("preserves live automatic overrides across reload and clears them otherwise", async () => {

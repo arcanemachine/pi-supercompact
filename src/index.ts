@@ -81,6 +81,7 @@ const CONTEXT_MESSAGE_TYPE = "pi-supercompact:context";
 const CONTINUATION_OUTCOME_ENTRY_TYPE = "pi-supercompact:continuation-outcome";
 const SESSION_PERMISSION_ENTRY_TYPE = "pi-supercompact:session-permission";
 const SESSION_AUTOMATIC_ENTRY_TYPE = "pi-supercompact:session-automatic";
+const SESSION_STATUS_ENTRY_TYPE = "pi-supercompact:session-status";
 const SECTION_REQUEST_TYPE = "pi-supercompact:section-request";
 const SECTION_GO_ON_TYPE = "pi-supercompact:section-go-on";
 const PERMISSION_TYPE = "pi-supercompact:permission";
@@ -119,7 +120,7 @@ const DEFAULT_FORCE_AT_PERCENT = 90;
 const INVALID_THRESHOLDS_MESSAGE =
   "automatic supercompact thresholds must be between 0 and 100, with prepareAtPercent below forceAtPercent";
 const USAGE =
-  "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | section --agent [hint] | section --undo | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]";
+  "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | section --agent [hint] | section --undo | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | status [show|hide] | abort]";
 
 const SESSION_ENDED = new Error("The session ended.");
 
@@ -213,8 +214,9 @@ interface SessionPermissionEntryData {
 
 type SessionAutomaticOverride = boolean;
 
-interface SessionAutomaticEntryData {
-  enabled: SessionAutomaticOverride;
+/** A switch that the user set for this session. */
+interface SessionSwitchEntryData {
+  enabled: boolean;
 }
 
 type PreparationOrigin = "explicit" | "automatic";
@@ -291,6 +293,8 @@ interface ConfiguredPolicy {
   reviewSections: boolean;
   /** Check the summary of a full supercompaction before it is used. */
   checkSummary: boolean;
+  /** Show the state in the footer. */
+  showStatus: boolean;
 }
 
 interface RawConfiguredPolicy {
@@ -299,6 +303,7 @@ interface RawConfiguredPolicy {
   automatic?: Partial<AutomaticPolicy>;
   reviewSections?: boolean;
   checkSummary?: boolean;
+  showStatus?: boolean;
 }
 
 type ConfigReadResult =
@@ -387,6 +392,7 @@ function readAgentRequestConfig(
     "automatic",
     "reviewSections",
     "checkSummary",
+    "showStatus",
   ];
   if (!recognizedProperties.some((property) => property in namespace)) {
     return { kind: "absent" };
@@ -397,6 +403,7 @@ function readAgentRequestConfig(
     "agentRequestsRequireConfirmation",
     "reviewSections",
     "checkSummary",
+    "showStatus",
   ]) {
     if (property in namespace && typeof namespace[property] !== "boolean") {
       return {
@@ -453,6 +460,9 @@ function readAgentRequestConfig(
       ...(typeof namespace.checkSummary === "boolean"
         ? { checkSummary: namespace.checkSummary }
         : {}),
+      ...(typeof namespace.showStatus === "boolean"
+        ? { showStatus: namespace.showStatus }
+        : {}),
       ...(isRecord(automatic)
         ? {
             automatic: {
@@ -483,6 +493,7 @@ function strictConfiguredPolicy(): ConfiguredPolicy {
     },
     reviewSections: true,
     checkSummary: true,
+    showStatus: true,
   };
 }
 
@@ -532,6 +543,7 @@ function policyFromConfig(
     automatic,
     reviewSections: config.reviewSections ?? false,
     checkSummary: config.checkSummary ?? true,
+    showStatus: config.showStatus ?? true,
   };
 }
 
@@ -1131,6 +1143,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   };
   let sessionPermissionOverride: SessionPermissionOverride | undefined;
   let sessionAutomaticOverride: SessionAutomaticOverride | undefined;
+  let sessionShowStatus: boolean | undefined;
   let softThresholdAttempted = false;
   let forceThresholdAttempted = false;
   let preparationGrant: PreparationGrant | undefined;
@@ -1145,6 +1158,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   let sectionMessageId: string | undefined;
   let reviewSections = false;
   let checkSummary = true;
+  let showStatus = true;
   let lastRequest: LastRequest | undefined;
   /** Shared by all extensions, so it has what later ones change, too. */
   let runPromptOptions:
@@ -1278,6 +1292,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     forceThresholdAttempted = false;
   };
 
+  const statusIsShown = (): boolean => sessionShowStatus ?? showStatus;
+
   /** Runs after every change of a supercompaction's state. */
   const updateStatus = (ctx: ExtensionContext): void => {
     // It may have ended without another turn.
@@ -1294,7 +1310,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
                 (sessionPermissionOverride || isAllowedByFlag())
               ? "Supercompact: agent-driven-allow 🗜️ "
               : undefined;
-    ctx.ui.setStatus(STATUS_KEY, status);
+    ctx.ui.setStatus(STATUS_KEY, statusIsShown() ? status : undefined);
   };
 
   const persistSessionPermissionOverride = (): void => {
@@ -1306,7 +1322,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
   const persistSessionAutomaticOverride = (): void => {
     if (sessionAutomaticOverride === undefined) return;
-    pi.appendEntry<SessionAutomaticEntryData>(SESSION_AUTOMATIC_ENTRY_TYPE, {
+    pi.appendEntry<SessionSwitchEntryData>(SESSION_AUTOMATIC_ENTRY_TYPE, {
       enabled: sessionAutomaticOverride,
     });
   };
@@ -1333,16 +1349,14 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return undefined;
   };
 
-  const restoreSessionAutomaticOverride = (
+  const restoreSessionSwitch = (
     ctx: ExtensionContext,
-  ): SessionAutomaticOverride | undefined => {
+    entryType: string,
+  ): boolean | undefined => {
     const branch = ctx.sessionManager.getBranch();
     for (let index = branch.length - 1; index >= 0; index -= 1) {
       const entry = branch[index];
-      if (
-        entry?.type !== "custom" ||
-        entry.customType !== SESSION_AUTOMATIC_ENTRY_TYPE
-      ) {
+      if (entry?.type !== "custom" || entry.customType !== entryType) {
         continue;
       }
       if (!isRecord(entry.data) || typeof entry.data.enabled !== "boolean") {
@@ -1473,6 +1487,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     configuredAutomatic = policy.automatic;
     reviewSections = policy.reviewSections;
     checkSummary = policy.checkSummary;
+    showStatus = policy.showStatus;
   };
 
   const clearDecisionState = (ctx?: ExtensionContext): void => {
@@ -2287,6 +2302,18 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     );
   };
 
+  const setStatusShown = (shown: boolean, ctx: ExtensionContext): void => {
+    sessionShowStatus = shown;
+    pi.appendEntry<SessionSwitchEntryData>(SESSION_STATUS_ENTRY_TYPE, {
+      enabled: shown,
+    });
+    updateStatus(ctx);
+    notify(
+      ctx,
+      `The footer status is ${shown ? "shown" : "hidden"} for this live session.`,
+    );
+  };
+
   pi.on("session_tree", (_event, ctx) => {
     dropUnstartedSection(ctx);
     if (request?.phase === "checking") {
@@ -2323,7 +2350,11 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         : undefined;
     sessionAutomaticOverride =
       event.reason === "reload"
-        ? restoreSessionAutomaticOverride(ctx)
+        ? restoreSessionSwitch(ctx, SESSION_AUTOMATIC_ENTRY_TYPE)
+        : undefined;
+    sessionShowStatus =
+      event.reason === "reload"
+        ? restoreSessionSwitch(ctx, SESSION_STATUS_ENTRY_TYPE)
         : undefined;
     resetAutomaticThresholds();
     applyConfiguredPolicy(ctx);
@@ -2367,6 +2398,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     abortedConfirmationIds.clear();
     sessionPermissionOverride = undefined;
     sessionAutomaticOverride = undefined;
+    sessionShowStatus = undefined;
     resetAutomaticThresholds();
     applyConfiguredPolicy(ctx);
     updateStatus(ctx);
@@ -4091,6 +4123,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
           description: "Deny agent requests and cancel pending supercompaction",
         },
         {
+          value: "status",
+          description: "Show or hide the footer status",
+        },
+        { value: "status show", description: "Show the footer status" },
+        { value: "status hide", description: "Hide the footer status" },
+        {
           value: "abort",
           description: "Cancel supercompaction",
         },
@@ -4150,6 +4188,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         allowAgentRequestsOnce(ctx);
       } else if (action === "agent-driven-deny" && !remainder) {
         denyAgentRequests(ctx);
+      } else if (action === "status" && !remainder) {
+        setStatusShown(!statusIsShown(), ctx);
+      } else if (action === "status" && /^(show|hide)$/i.test(remainder)) {
+        setStatusShown(remainder.toLowerCase() === "show", ctx);
       } else if (action === "abort" && !remainder) {
         abortSupercompact(ctx);
       } else {

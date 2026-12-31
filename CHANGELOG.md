@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Hide or show the footer status with `/supercompact status [show|hide]`, or by default with the `showStatus` setting.
+
 ## 0.17.1 - 2026-12-31
 
 - Put the hidden line about the agent's permission before the user's message. After it, it was the last row in `/tree`, and picking it put its text into the editor.
