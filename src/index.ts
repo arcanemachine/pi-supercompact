@@ -41,10 +41,11 @@ import {
   previewWords,
   SectionPicker,
 } from "./section-picker.js";
+import { checkHandoff } from "./summary-check.js";
 import {
   summarizeSection,
   type AskModel,
-  type SectionSummary,
+  type SettledSummary,
 } from "./section-summary.js";
 
 const PREPARATION_REQUEST_TYPE = "pi-supercompact:preparation-request";
@@ -61,6 +62,7 @@ const SECTION_TOOL_NAME = "supercompact_section";
 const SETTINGS_FILE_NAME = "settings.json";
 const STATUS_KEY = "pi-supercompact";
 const SECTION_WIDGET_KEY = "pi-supercompact:section";
+const CHECK_WIDGET_KEY = "pi-supercompact:check";
 const CLAUDE_BRIDGE_PROVIDER = "claude-bridge";
 const SECTION_NEEDS_IDLE =
   "Wait for the agent to finish before compacting a section.";
@@ -147,6 +149,10 @@ type RequestPhase =
   | "queued-summary"
   | "awaiting-summary"
   | "summary-ready"
+  /** The session is idle meanwhile. */
+  | "checking"
+  /** A turn interrupted the check. A new decision and summary follow it. */
+  | "restarting"
   | "compacting";
 
 type AgentPermission = "allowed" | "allowed-noconfirm" | "denied";
@@ -193,7 +199,13 @@ interface SupercompactRequest {
   preparation?: ConfirmedPreparationContext;
   continuationOverride?: ContinuationAction;
   action?: ContinuationAction;
+  /** As the agent wrote it in the session. */
   summary?: string;
+  /** The latest version from the check, if that changed it. */
+  checkedSummary?: string;
+  check?: AbortController;
+  /** Present after a restart, which is not checked again. */
+  earlierSummaries: string[];
 }
 
 interface SummaryRequestDetails {
@@ -206,6 +218,11 @@ interface PreparationRequestDetails {
 
 interface RestoredContextDetails {
   summary?: unknown;
+}
+
+/** Replies in the session that the final summary replaces, but does not equal. */
+interface WrittenSummariesDetails {
+  writtenSummaries: string[];
 }
 
 interface DecisionToolDetails {
@@ -224,6 +241,8 @@ interface ConfiguredPolicy {
   automatic: AutomaticPolicy;
   /** Ask before a section is replaced. */
   reviewSections: boolean;
+  /** Check the summary of a full supercompaction before it is used. */
+  checkSummary: boolean;
 }
 
 interface RawConfiguredPolicy {
@@ -231,6 +250,7 @@ interface RawConfiguredPolicy {
   agentRequestsRequireConfirmation?: boolean;
   automatic?: Partial<AutomaticPolicy>;
   reviewSections?: boolean;
+  checkSummary?: boolean;
 }
 
 type ConfigReadResult =
@@ -306,6 +326,7 @@ function readAgentRequestConfig(
     "agentRequestsRequireConfirmation",
     "automatic",
     "reviewSections",
+    "checkSummary",
   ];
   if (!recognizedProperties.some((property) => property in namespace)) {
     return { kind: "absent" };
@@ -315,6 +336,7 @@ function readAgentRequestConfig(
     "agentRequestsAllowed",
     "agentRequestsRequireConfirmation",
     "reviewSections",
+    "checkSummary",
   ]) {
     if (property in namespace && typeof namespace[property] !== "boolean") {
       return {
@@ -368,6 +390,9 @@ function readAgentRequestConfig(
       ...(typeof namespace.reviewSections === "boolean"
         ? { reviewSections: namespace.reviewSections }
         : {}),
+      ...(typeof namespace.checkSummary === "boolean"
+        ? { checkSummary: namespace.checkSummary }
+        : {}),
       ...(isRecord(automatic)
         ? {
             automatic: {
@@ -397,6 +422,7 @@ function strictConfiguredPolicy(): ConfiguredPolicy {
       forceAtPercent: DEFAULT_FORCE_AT_PERCENT,
     },
     reviewSections: true,
+    checkSummary: true,
   };
 }
 
@@ -445,6 +471,7 @@ function policyFromConfig(
         : "denied",
     automatic,
     reviewSections: config.reviewSections ?? false,
+    checkSummary: config.checkSummary ?? true,
   };
 }
 
@@ -594,7 +621,7 @@ interface SectionJob {
   instructions: string;
   controller: AbortController;
   /** Absent until it is written. */
-  summary?: SectionSummary;
+  summary?: SettledSummary;
 }
 
 export function buildPreparationPrompt(
@@ -710,7 +737,7 @@ export function buildSummaryPrompt(
     `Output only the handoff: no wrapper, code fence, comment or tool call. The continuation is already recorded${continuation ? ` as ${continuation}` : ""}; don't change it or go on with the task.`,
     ...(emphasis ? ["", emphasis] : []),
     "",
-    "Sections, in this order. Leave out empty ones, except Next action:",
+    "Sections, each with a `##` heading, in this order. Leave out empty ones, except Next action:",
     "- Current objective",
     "- Current direction and authorization boundaries",
     "- Current state",
@@ -732,7 +759,9 @@ export function buildSummaryPrompt(
   ].join("\n");
 }
 
-const NEXT_ACTION_HEADING = /^#+[ \t]+next action\b.*$/gim;
+/** As a heading, or as a list item or label, which some models write instead. */
+const NEXT_ACTION_HEADING =
+  /^(?:#+[ \t]+(?:\*\*)?next action\b[^\n:]*:?|[ \t]*(?:[-*+][ \t]+|\d+\.[ \t]+)?(?:\*\*)?next action(?:\*\*)?[ \t]*(?::|$))(?:\*\*)?/gim;
 
 /** The final Next action section, or undefined when the summary lacks one. */
 function nextActionSection(summary: string): string | undefined {
@@ -886,6 +915,24 @@ function preparationIdFromDetails(details: unknown): string | undefined {
   return typeof preparationId === "string" ? preparationId : undefined;
 }
 
+function writtenSummariesFromDetails(details: unknown): string[] {
+  const written = isRecord(details) ? details.writtenSummaries : undefined;
+  return Array.isArray(written)
+    ? written.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+/** The replies that would otherwise stay beside the final summary. */
+function describeWrittenSummaries(
+  request: SupercompactRequest,
+): Partial<WrittenSummariesDetails> {
+  const writtenSummaries = [
+    ...request.earlierSummaries,
+    ...(request.checkedSummary && request.summary ? [request.summary] : []),
+  ];
+  return writtenSummaries.length > 0 ? { writtenSummaries } : {};
+}
+
 function summaryFromDetails(details: unknown): string | undefined {
   if (!isRecord(details)) return undefined;
   const summary = (details as RestoredContextDetails).summary;
@@ -982,7 +1029,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
   let request: SupercompactRequest | undefined;
   /** Shown by Pi's expandable compaction row, so the reply need not repeat it. */
-  let latestCompactionSummary: string | undefined;
+  let latestCompactionSummaries: string[] = [];
   let configuredPermission: ConfiguredPermission = "denied";
   let configuredAutomatic: AutomaticPolicy = {
     enabled: false,
@@ -1000,16 +1047,21 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   let confirmationRevoked = false;
   let sectionJob: SectionRequest | SectionJob | undefined;
   let reviewSections = false;
+  let checkSummary = true;
   let replacedSystemPrompt: ContextMessage | undefined;
   const abortedConfirmationIds = new Set<string>();
   const activeDecisionToolCallIds = new Set<string>();
 
   const refreshLatestCompactionSummary = (ctx: ExtensionContext): void => {
-    latestCompactionSummary = ctx.sessionManager
+    const entry = ctx.sessionManager
       .getBranch()
-      .flatMap((entry) => (entry.type === "compaction" ? [entry.summary] : []))
-      .at(-1)
-      ?.trim();
+      .filter((item) => item.type === "compaction")
+      .at(-1);
+    latestCompactionSummaries = entry
+      ? [entry.summary, ...writtenSummariesFromDetails(entry.details)].map(
+          (summary) => summary.trim(),
+        )
+      : [];
   };
 
   // Display only: the session and the model keep the full reply. A reply that
@@ -1022,9 +1074,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       const text = markdown.trim();
       const pending =
         request && !request.compactionCompleted
-          ? request.summary?.trim()
-          : undefined;
-      return text && (text === pending || text === latestCompactionSummary)
+          ? [...request.earlierSummaries, request.summary?.trim()]
+          : [];
+      return text &&
+        (pending.includes(text) || latestCompactionSummaries.includes(text))
         ? ""
         : markdown;
     },
@@ -1244,6 +1297,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     configuredPermission = policy.permission;
     configuredAutomatic = policy.automatic;
     reviewSections = policy.reviewSections;
+    checkSummary = policy.checkSummary;
   };
 
   const clearDecisionState = (ctx?: ExtensionContext): void => {
@@ -1255,6 +1309,31 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     if (preparationGrant?.consumed) preparationGrant = undefined;
   };
 
+  const stopCheck = (ctx: ExtensionContext, reason?: Error): void => {
+    if (request?.phase !== "checking") return;
+    request.check?.abort(reason);
+    if (ctx.hasUI) ctx.ui.setWidget(CHECK_WIDGET_KEY, undefined);
+  };
+
+  /** Drop the request, and show the summaries again that it kept hidden. */
+  const dropRequest = (ctx: ExtensionContext): void => {
+    stopCheck(ctx);
+    const hidSummary = Boolean(
+      request?.summary || request?.earlierSummaries.length,
+    );
+    request = undefined;
+    // Pi has no plain redraw call; this one redraws replies.
+    if (hidSummary && ctx.hasUI) ctx.ui.setHiddenThinkingLabel();
+  };
+
+  /** End a supercompaction outside its own turns. */
+  const dropSettledRequest = (ctx: ExtensionContext, message: string): void => {
+    dropRequest(ctx);
+    clearConsumedPreparation();
+    updateStatus(ctx);
+    notify(ctx, message, "warning");
+  };
+
   const cancelPreNativeWorkflow = (ctx: ExtensionContext): boolean => {
     if (
       request &&
@@ -1264,7 +1343,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
     if (!request && !preparationGrant) return false;
 
-    request = undefined;
+    dropRequest(ctx);
     preparationGrant = undefined;
     clearDecisionState(ctx);
     updateStatus(ctx);
@@ -1272,12 +1351,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   };
 
   const fail = (ctx: ExtensionContext, message: string): void => {
-    const hidSummary = Boolean(request?.summary);
     clearDecisionState(ctx);
-    request = undefined;
-    // Pi has no plain redraw call; this one redraws replies, so the hidden
-    // summary appears.
-    if (hidSummary && ctx.hasUI) ctx.ui.setHiddenThinkingLabel();
+    dropRequest(ctx);
     confirmationAbortController?.abort();
     confirmationId = undefined;
     confirmationAbortController = undefined;
@@ -1325,7 +1400,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       }
 
       request.action = params.continuation;
-      request.continuationOverride = undefined;
       request.phase = "decision-ready";
       request.attempts = 0;
       clearDecisionState(ctx);
@@ -1375,6 +1449,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     ctx: ExtensionContext,
     automaticForce = false,
     continuationOverride?: ContinuationAction,
+    earlierSummaries: string[] = [],
   ): { started: true } | { started: false; reason: string } => {
     if (request) {
       return {
@@ -1394,6 +1469,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const idle = ctx.isIdle();
     const id = createId();
     const prepared = preparation !== undefined;
+    // Kept for a restart, which decides again.
+    const keptOverride =
+      continuationOverride ??
+      (prepared ? preparationGrant?.continuationOverride : undefined);
     request = {
       id,
       phase: prepared ? "queued-summary" : "queued-decision",
@@ -1403,7 +1482,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       extraContext: extraContext.trim(),
       automaticForce,
       preparation,
-      ...(continuationOverride ? { continuationOverride } : {}),
+      earlierSummaries,
+      ...(keptOverride ? { continuationOverride: keptOverride } : {}),
       ...(prepared ? { action: preparation.expectedContinuation } : {}),
     };
 
@@ -1558,9 +1638,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
     const parsed: ParsedSuperSummary = {
       action: request.action,
-      summary: request.summary,
+      summary: request.checkedSummary ?? request.summary,
       preparation: request.preparation,
     };
+    const written = describeWrittenSummaries(request);
     const content = buildContinuationMessage(parsed, {
       summaryInCompaction: compactionSummary === parsed.summary,
       hasTranscript: ctx.sessionManager.getSessionFile() !== undefined,
@@ -1578,6 +1659,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         continuation: parsed.action,
         summary: parsed.summary,
         preparation: parsed.preparation,
+        ...written,
       },
     };
 
@@ -1991,11 +2073,18 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
   pi.on("session_tree", (_event, ctx) => {
     dropUnstartedSection(ctx);
+    if (request?.phase === "checking") {
+      dropSettledRequest(
+        ctx,
+        "Supercompaction was canceled: the conversation has changed.",
+      );
+    }
     refreshLatestCompactionSummary(ctx);
   });
 
   pi.on("session_start", (event, ctx) => {
     dropUnstartedSection(ctx);
+    stopCheck(ctx, SESSION_ENDED);
     replacedSystemPrompt = undefined;
     refreshLatestCompactionSummary(ctx);
     const canceledPreparation = Boolean(
@@ -2042,8 +2131,9 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", (_event, ctx) => {
     dropSectionJob(ctx, SESSION_ENDED);
+    stopCheck(ctx, SESSION_ENDED);
     replacedSystemPrompt = undefined;
-    latestCompactionSummary = undefined;
+    latestCompactionSummaries = [];
     const canceledPreparation = Boolean(
       (preparationGrant && !preparationGrant.consumed) || confirmationId,
     );
@@ -2081,7 +2171,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         : undefined;
     const activeSummaryRequestId =
       request?.phase === "queued-summary" ||
-      request?.phase === "awaiting-summary"
+      request?.phase === "awaiting-summary" ||
+      request?.phase === "checking"
         ? request.id
         : undefined;
     // Keep the preparation prompt until the request finishes. Removing it when
@@ -2105,6 +2196,9 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       latestContextIndex = index;
       const summary = summaryFromDetails(message.details);
       if (summary) restoredSummaries.add(summary);
+      for (const written of writtenSummariesFromDetails(message.details)) {
+        restoredSummaries.add(written);
+      }
     });
 
     let changed = false;
@@ -2378,12 +2472,15 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   // Without a next action the summary is probably broken: let Pi write its own.
   pi.on("session_before_compact", (event) => {
     if (request?.phase !== "compacting" || !request.summary) return;
-    if (!nextActionSection(request.summary)) return;
+    const summary = request.checkedSummary ?? request.summary;
+    if (!nextActionSection(summary)) return;
+    const written = describeWrittenSummaries(request);
     return {
       compaction: {
-        summary: request.summary,
+        summary,
         firstKeptEntryId: event.preparation.firstKeptEntryId,
         tokensBefore: event.preparation.tokensBefore,
+        ...(written.writtenSummaries ? { details: written } : {}),
       },
     };
   });
@@ -2392,8 +2489,23 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     dropUnstartedSection(ctx);
     refreshLatestCompactionSummary(ctx);
     resetAutomaticThresholds();
+    if (request?.phase === "restarting") {
+      dropSettledRequest(
+        ctx,
+        "Supercompaction does not start over: Pi has compacted the conversation.",
+      );
+      return;
+    }
     if (request) {
       request.compactionCompleted = true;
+      if (request.phase !== "checking") return;
+      // No turn ends after this, so finish once Pi is done with its own work.
+      stopCheck(ctx);
+      request.phase = "summary-ready";
+      const current = request;
+      setTimeout(() => {
+        if (request === current) startCompaction(ctx);
+      });
       return;
     }
     if (
@@ -2405,9 +2517,26 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
   });
 
+  // The summary, its next action and the choice to continue may be out of date
+  // after this turn.
+  pi.on("agent_start", (_event, ctx) => {
+    if (request?.phase !== "checking") return;
+    stopCheck(ctx);
+    request.phase = "restarting";
+    notify(
+      ctx,
+      "The conversation went on, so supercompaction starts over after this turn.",
+    );
+  });
+
   pi.on("agent_settled", (_event, ctx) => {
     continueWaitingSection();
     if (!request) return;
+
+    if (request.phase === "restarting") {
+      startOver(request, ctx);
+      return;
+    }
 
     if (request.phase === "decision-ready") {
       queueSummary(ctx);
@@ -2482,7 +2611,18 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       }
     }
 
-    if (request.phase === "summary-ready") startCompaction(ctx);
+    if (request.phase !== "summary-ready") return;
+    // After a restart, another check could go on forever. And once Pi has
+    // compacted by itself, the messages to compare with are gone.
+    if (
+      checkSummary &&
+      request.earlierSummaries.length === 0 &&
+      !request.compactionCompleted
+    ) {
+      void checkBeforeCompaction(request, ctx);
+    } else {
+      startCompaction(ctx);
+    }
   });
 
   const clearOneShotNoConfirmGrant = (ctx: ExtensionContext): boolean => {
@@ -2778,8 +2918,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       return;
     }
 
+    // The turn that interrupted a check is not part of the supercompaction.
+    const isBetweenTurns =
+      request?.phase === "checking" || request?.phase === "restarting";
     const shouldAbortAgentTurn =
-      hadRequest || ((hadPreparation || hadConfirmation) && !ctx.isIdle());
+      !isBetweenTurns &&
+      (hadRequest || ((hadPreparation || hadConfirmation) && !ctx.isIdle()));
     if (confirmationId) abortedConfirmationIds.add(confirmationId);
     confirmationAbortController?.abort();
     confirmationId = undefined;
@@ -2788,7 +2932,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     if (preparationGrant) preparationGrant.revoked = true;
     preparationGrant = undefined;
     oneShotNoConfirmGrant = undefined;
-    request = undefined;
+    dropRequest(ctx);
     clearDecisionState(ctx);
     updateStatus(ctx);
     notify(
@@ -2800,13 +2944,17 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     if (shouldAbortAgentTurn) ctx.abort();
   };
 
-  const showSectionProgress = (ctx: ExtensionContext, step: string): void => {
-    ctx.ui.setWidget(SECTION_WIDGET_KEY, (tui, theme) => {
+  const showProgress = (
+    ctx: ExtensionContext,
+    key: string,
+    text: string,
+  ): void => {
+    ctx.ui.setWidget(key, (tui, theme) => {
       const loader = new Loader(
         tui,
-        (text) => theme.fg("accent", text),
-        (text) => theme.fg("muted", text),
-        `Compacting section: ${step}… (/supercompact abort to cancel)`,
+        (part) => theme.fg("accent", part),
+        (part) => theme.fg("muted", part),
+        `${text}… (/supercompact abort to cancel)`,
       );
       return {
         // Pi already puts an empty line above a widget.
@@ -2816,6 +2964,9 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       };
     });
   };
+
+  const showSectionProgress = (ctx: ExtensionContext, step: string): void =>
+    showProgress(ctx, SECTION_WIDGET_KEY, `Compacting section: ${step}`);
 
   const dropSectionJob = (ctx: ExtensionContext, reason?: Error): boolean => {
     if (!sectionJob) return false;
@@ -2873,18 +3024,24 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return last < 0 ? undefined : rows[last + 1]?.text;
   };
 
+  /** The conversation as the model gets it. */
+  const readSentMessages = (ctx: ExtensionContext): ContextMessage[] => {
+    const { messages } = ctx.sessionManager.buildSessionProjection();
+    return removeWorkflowMessages(messages) ?? messages;
+  };
+
   /**
-   * Side conversations that all continue from the conversation as it is now, so
-   * they share its prompt cache while it goes on.
+   * Side conversations that all continue from the same messages, so they share
+   * the prompt cache of the conversation while it goes on.
    */
   const openSideConversations = (
     ctx: ExtensionContext,
     signal: AbortSignal,
+    sent: ContextMessage[],
+    usageKind: string,
   ): { ask: AskModel; close: () => void } => {
     const { model, modelRegistry } = ctx;
     if (!model) throw new Error("No model is selected.");
-    const { messages } = ctx.sessionManager.buildSessionProjection();
-    const sent = removeWorkflowMessages(messages) ?? messages;
     const conversation = convertToLlm(
       replacedSystemPrompt
         ? [
@@ -2916,7 +3073,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         // The usage of a stopped request counts too, but not in another session.
         if (reply.usage.totalTokens > 0 && signal.reason !== SESSION_ENDED) {
           pi.appendUsage({
-            kind: "supercompact-section",
+            kind: usageKind,
             provider: reply.provider,
             model: reply.model,
             usage: reply.usage,
@@ -2947,6 +3104,113 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     };
   };
 
+  /**
+   * The compaction follows in any case, with the latest version there is. Once
+   * the check was stopped, the session may be gone, so `ctx` is not used then.
+   */
+  const checkBeforeCompaction = async (
+    current: SupercompactRequest,
+    ctx: ExtensionContext,
+  ): Promise<void> => {
+    const { summary, action, preparation } = current;
+    if (!summary || !action) return;
+    const controller = new AbortController();
+    current.phase = "checking";
+    current.check = controller;
+    const sides: Array<ReturnType<typeof openSideConversations>> = [];
+    const open = (messages: ContextMessage[]) => {
+      const side = openSideConversations(
+        ctx,
+        controller.signal,
+        messages,
+        "supercompact-check",
+      );
+      sides.push(side);
+      return side;
+    };
+    let warning: string | undefined;
+    try {
+      const sent = readSentMessages(ctx);
+      const summaryRequest = sent.findIndex(isSummaryRequestMessage);
+      if (summaryRequest < 0) throw new Error("the summary's request is gone");
+      const checker = open(sent.slice(0, summaryRequest));
+      let writer: ReturnType<typeof openSideConversations> | undefined;
+      const { openPoints } = await checkHandoff({
+        handoff: {
+          summary,
+          continuation: action,
+          nextAction: preparation?.nextAction,
+          extraContext: [
+            current.extraContext,
+            preparation?.runExtraContext,
+            preparation?.agentExtraContext,
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        },
+        askChecker: checker.ask,
+        askWriter: (thread) => {
+          writer ??= open(sent);
+          return writer.ask(thread);
+        },
+        hasNextAction: (text) => nextActionSection(text) !== undefined,
+        onProgress: (step) => {
+          if (controller.signal.aborted || !ctx.hasUI) return;
+          showProgress(
+            ctx,
+            CHECK_WIDGET_KEY,
+            `Supercompacting: ${step[0].toLowerCase()}${step.slice(1)}`,
+          );
+        },
+        onDraft: (text) => {
+          current.checkedSummary = text;
+        },
+      });
+      if (openPoints) {
+        warning =
+          "The checker still objects to the summary. Its latest version is used.";
+      }
+    } catch (error) {
+      warning = `The summary could not be fully checked, and its latest version is used: ${error instanceof Error ? error.message : String(error)}`;
+    } finally {
+      for (const side of sides) side.close();
+    }
+    if (controller.signal.aborted) return;
+    if (ctx.hasUI) ctx.ui.setWidget(CHECK_WIDGET_KEY, undefined);
+    if (warning) notify(ctx, warning, "warning");
+    current.phase = "summary-ready";
+    startCompaction(ctx);
+  };
+
+  const startOver = (
+    interrupted: SupercompactRequest,
+    ctx: ExtensionContext,
+  ): void => {
+    clearConsumedPreparation();
+    // Its summary stays hidden, unless the restart fails.
+    request = undefined;
+    const result = beginSupercompact(
+      interrupted.extraContext ||
+        interrupted.preparation?.runExtraContext ||
+        "",
+      undefined,
+      ctx,
+      interrupted.automaticForce,
+      interrupted.continuationOverride,
+      interrupted.summary ? [interrupted.summary.trim()] : [],
+    );
+    if (result.started) {
+      notify(
+        ctx,
+        "Supercompaction starts over. This time, the summary is not checked.",
+      );
+      return;
+    }
+    if (ctx.hasUI) ctx.ui.setHiddenThinkingLabel();
+    updateStatus(ctx);
+    notify(ctx, result.reason, "error");
+  };
+
   const supercompactionIsActive = (): boolean =>
     Boolean(
       request ||
@@ -2957,7 +3221,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   /** Apply the summary now, or once the agent has finished. */
   const applySection = async (
     job: SectionJob,
-    summary: SectionSummary,
+    summary: SettledSummary,
   ): Promise<void> => {
     const { ctx, pick, entryIds } = job;
     const { rows } = job.source;
@@ -3052,7 +3316,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const { rows } = job.source;
     let side: ReturnType<typeof openSideConversations> | undefined;
     try {
-      side = openSideConversations(ctx, controller.signal);
+      side = openSideConversations(
+        ctx,
+        controller.signal,
+        readSentMessages(ctx),
+        "supercompact-section",
+      );
       const summary = await summarizeSection(
         {
           firstMessage: rows[pick.first].text,
@@ -3200,7 +3469,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
   const confirmSection = async (
     job: SectionJob,
-    summary: SectionSummary,
+    summary: SettledSummary,
   ): Promise<void> => {
     const { ctx, pick } = job;
     const { rows } = job.source;

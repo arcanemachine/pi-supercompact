@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Check the summary of a full supercompaction against the conversation before it is used, as for sections. If you write something meanwhile, supercompaction starts over after the agent's reply. Set `checkSummary` to `false` to turn the check off.
+- Accept a summary whose next action is a list item or a label instead of a heading. Pi's own summary was used in its place.
+- Keep the points of a checker that forgot its verdict, also for sections. It was asked again without them, and could then agree.
+
 ## 0.13.2 - 2026-12-31
 
 - Compact after `/supercompact run` when the next task waits for you. Some agents asked for your go instead, and did not compact.

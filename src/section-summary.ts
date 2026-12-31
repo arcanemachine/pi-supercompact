@@ -17,7 +17,7 @@ export interface SectionDescription {
   instructions?: string;
 }
 
-export interface SectionSummary {
+export interface SettledSummary {
   text: string;
   /** What the checker still objects to after the last round. */
   openPoints?: string;
@@ -25,6 +25,7 @@ export interface SectionSummary {
 
 const MAX_CHECKS = 3;
 const QUOTE_LENGTH = 400;
+const SUMMARY_PLACE = "text between <summary> and </summary>";
 
 function quote(text: string): string {
   return JSON.stringify(
@@ -57,7 +58,7 @@ function describeSection(section: SectionDescription): string {
   ].join("\n");
 }
 
-const REPLY_RULE =
+export const REPLY_RULE =
   "Do not call tools and do not continue the work: your reply is text only, and the conversation does not see it.";
 
 export function buildWriterPrompt(section: SectionDescription): string {
@@ -85,7 +86,10 @@ export function buildWriterPrompt(section: SectionDescription): string {
   ].join("\n");
 }
 
-const VERDICT_RULE =
+export const POINT_RULE =
+  "For each point, quote the message that proves it and say what would go wrong otherwise. Leave out wording, style and details that nobody will need. No points is a good answer, but the list comes first.";
+
+export const VERDICT_RULE =
   'End with a line that says only "Agreed" when nothing has to change, or "Not agreed" when something does.';
 
 export function buildCheckerPrompt(
@@ -110,7 +114,7 @@ export function buildCheckerPrompt(
     "- what is stated as verified but was not;",
     "- what must go, because it repeats messages outside the section or serves no later work.",
     "",
-    "For each point, quote the message that proves it and say what would go wrong otherwise. Leave out wording, style and details that nobody will need. No points is a good answer, but the list comes first.",
+    POINT_RULE,
     VERDICT_RULE,
   ].join("\n");
 }
@@ -195,7 +199,7 @@ function findReplyProblem(reply: ModelReply): string | undefined {
 }
 
 /** A side conversation. An unusable reply is asked for once more, and never kept. */
-class Thread {
+export class SideThread {
   private readonly messages: ModelMessage[] = [];
 
   constructor(
@@ -208,17 +212,14 @@ class Thread {
     expected: string,
     parse: (text: string) => T | undefined,
   ): Promise<T & { text: string }> {
+    const message = toUserMessage(prompt);
+    let attempt = [message];
     let problem: string | undefined;
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      const message = toUserMessage(
-        problem
-          ? `${prompt}\n\nYour previous reply could not be used: ${problem}.`
-          : prompt,
-      );
-      const reply = await this.ask([...this.messages, message]);
+    for (let count = 1; count <= 2; count++) {
+      const reply = await this.ask([...this.messages, ...attempt]);
       if (reply.stopReason === "error") {
         problem = undefined;
-        if (attempt === 1) continue;
+        if (count === 1) continue;
         throw new Error(reply.errorMessage || "The model request failed.");
       }
       const text = getReplyText(reply);
@@ -228,35 +229,53 @@ class Thread {
         this.messages.push(message, reply);
         return { ...parsed, text };
       }
+      const isComplete = !problem;
       problem ??= `it has no ${expected}`;
+      // Without its own reply, a checker can forget the points it had found. A
+      // reply of one line has none, and would only be repeated.
+      attempt =
+        isComplete && text.includes("\n")
+          ? [
+              message,
+              reply,
+              toUserMessage(
+                `This reply could not be used: ${problem}. Give the whole reply again with that, and keep the points you had.`,
+              ),
+            ]
+          : [
+              toUserMessage(
+                `${prompt}\n\nYour previous reply could not be used: ${problem}.`,
+              ),
+            ];
     }
     throw new Error(`The ${this.name}'s reply could not be used: ${problem}.`);
   }
 }
 
 /**
- * One agent writes the summary and another checks it against the messages, until
- * they agree or the rounds are used up.
+ * One agent checks the other's summary against the messages, until they agree or
+ * the rounds are used up.
  */
-export async function summarizeSection(
-  section: SectionDescription,
-  ask: AskModel,
-  onProgress: (step: string) => void,
-): Promise<SectionSummary> {
-  const writer = new Thread("writer", ask);
-  const checker = new Thread("checker", ask);
-  const sendToWriter = (prompt: string) =>
-    writer.send(prompt, "text between <summary> and </summary>", parseSummary);
-
-  onProgress("Writing the summary");
-  let draft = await sendToWriter(buildWriterPrompt(section));
+export async function settleSummary(options: {
+  draft: string;
+  checkerPrompt: string;
+  writer: SideThread;
+  checker: SideThread;
+  onProgress: (step: string) => void;
+  /** What a new version must have, besides being between the tags. */
+  requirement?: { name: string; isMet: (summary: string) => boolean };
+  /** Gets every new version, so that one is left when a later reply fails. */
+  onDraft?: (summary: string) => void;
+}): Promise<SettledSummary> {
+  const { writer, checker, onProgress, requirement } = options;
+  let draft = { summary: options.draft, answers: "" };
   for (let check = 1; ; check++) {
     onProgress(`Checking the summary (round ${check} of up to ${MAX_CHECKS})`);
     const verdict = 'last line "Agreed" or "Not agreed"';
     const review =
       check === 1
         ? await checker.send(
-            buildCheckerPrompt(section, draft.summary),
+            options.checkerPrompt,
             `list of what was compared, followed by a ${verdict}`,
             parseFirstReview,
           )
@@ -270,6 +289,38 @@ export async function summarizeSection(
       return { text: draft.summary, openPoints: review.text };
     }
     onProgress("Settling the checker's points");
-    draft = await sendToWriter(buildRevisionPrompt(review.text));
+    draft = await writer.send(
+      buildRevisionPrompt(review.text),
+      requirement ? `${SUMMARY_PLACE} with ${requirement.name}` : SUMMARY_PLACE,
+      (text) => {
+        const parsed = parseSummary(text);
+        return parsed && (requirement?.isMet(parsed.summary) ?? true)
+          ? parsed
+          : undefined;
+      },
+    );
+    options.onDraft?.(draft.summary);
   }
+}
+
+/** One agent writes the summary of a section, and another checks it. */
+export async function summarizeSection(
+  section: SectionDescription,
+  ask: AskModel,
+  onProgress: (step: string) => void,
+): Promise<SettledSummary> {
+  const writer = new SideThread("writer", ask);
+  onProgress("Writing the summary");
+  const { summary } = await writer.send(
+    buildWriterPrompt(section),
+    SUMMARY_PLACE,
+    parseSummary,
+  );
+  return settleSummary({
+    draft: summary,
+    checkerPrompt: buildCheckerPrompt(section, summary),
+    writer,
+    checker: new SideThread("checker", ask),
+    onProgress,
+  });
 }

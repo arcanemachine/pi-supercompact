@@ -184,6 +184,26 @@ describe("section summary", () => {
     expect(requests[2][0]).toContain("no list of what was compared");
   });
 
+  it("keeps a checker's points in view when its verdict is missing", async () => {
+    const points = "The rule: missing.\n\nNo other changes needed.";
+    const { ask, requests } = createModel([
+      reply("<summary>\ndraft\n</summary>"),
+      reply(points),
+      reply("The rule: missing.\n\nNot agreed"),
+      reply("<summary>\nwith the rule\n</summary>"),
+      reply("Agreed"),
+    ]);
+
+    const result = await summarizeSection(SECTION, ask, () => {});
+
+    expect(result).toEqual({ text: "with the rule" });
+    expect(requests[2]).toHaveLength(3);
+    expect(requests[2][1]).toBe(points);
+    expect(requests[2][2]).toContain("keep the points you had");
+    // Only the usable reply stays in the conversation.
+    expect(requests[4].join()).not.toContain("No other changes needed");
+  });
+
   it("fails when the second reply cannot be used either", async () => {
     const { ask } = createModel([
       reply("<summary>it works</summary>"),

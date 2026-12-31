@@ -101,6 +101,15 @@ If user input is required, the agent asks and waits. The one-off authorization r
 
 `force` immediately starts the continuation-decision, canonical-summary, and native-compaction workflow. It bypasses preparation and final confirmation because the command itself is explicit user authorization. It remains available when agent-driven requests are denied. An explicit `-c`, `--continue`, `-s`, or `--stop` must appear immediately after `force`; the selected value is authoritative and the dedicated decision turn must record that exact value. Use `/supercompact abort` to cancel a flagged force workflow before native compaction.
 
+### The summary is checked
+
+Before a summary replaces the conversation, a side conversation compares it with the messages. The writer then corrects the summary or declines each point, for up to three rounds. A line above the input shows how far they are, and `/supercompact abort` cancels. This applies to every full supercompaction, also automatic ones. To skip it, set [`checkSummary`](#configuration) to `false`.
+
+- If they do not agree, or the check fails, the latest version is used, and a warning says so.
+- If you write something meanwhile, or a background task reports, the agent handles that first. Then supercompaction starts over with a new decision and a new summary, which is not checked again.
+
+The side conversations use the session's model and its prompt cache, cannot run tools, and leave only their token usage in the session.
+
 ### Compact a section
 
 ```text
@@ -186,7 +195,8 @@ Persistent request permission, optional confirmation, and automatic supercompact
       "prepareAtPercent": 80,
       "forceAtPercent": 90
     },
-    "reviewSections": false
+    "reviewSections": false,
+    "checkSummary": true
   }
 }
 ```
@@ -201,6 +211,7 @@ settings are ignored for untrusted projects.
 - `requireConfirmation` is no longer recognized or used.
 - `automatic` is optional. It enables automatic supercompact only when `enabled` is `true`. `prepareAtPercent` and `forceAtPercent` default to 80 and 90 when omitted. They must be finite percentages above 0 and below 100, with `prepareAtPercent` below `forceAtPercent`.
 - `reviewSections` defaults to `false`. Set it to `true` to confirm each summary of `/supercompact section` before it replaces anything.
+- `checkSummary` defaults to `true`. Set it to `false` to use the summary of a full supercompaction as the agent wrote it. Summaries of sections are always checked.
 
 For one Pi process, `--supercompact-auto` enables automatic supercompact and `--no-supercompact-auto` disables it. If both are supplied, the negative flag wins. Live `/supercompact auto-enable` or `/supercompact auto-disable` settings override flags; flags override trusted project or global configuration. These controls affect automatic triggering only, not the extension's tools or manual `/supercompact` commands.
 
@@ -272,9 +283,10 @@ An explicit `--continue` or `--stop` flag does not remove the dedicated decision
 2. Records a schema-validated `continue` or `stop` decision through the internal tool, with no other tool calls allowed.
 3. Queues a separate full-context canonical-summary turn.
 4. Writes the handoff as ordinary assistant Markdown, hidden in the TUI but kept in the session; this turn accepts no tool calls.
-5. Runs Pi's compaction with that summary once valid summary prose settles.
-6. Sends a short hidden message with any authorized preparation details, the next action, and where to find the earlier transcript (in saved sessions).
-7. Continues once or waits according to the validated decision.
+5. Checks that summary in side conversations, unless `checkSummary` is `false`, and corrects it if needed.
+6. Runs Pi's compaction with the result.
+7. Sends a short hidden message with any authorized preparation details, the next action, and where to find the earlier transcript (in saved sessions).
+8. Continues once or waits according to the validated decision.
 
 Prepared requests already carry a validated continuation outcome from the preparation or public request call, so they skip the redundant decision turn and queue the Markdown handoff directly. For unprepared force requests, the split keeps the long handoff in ordinary Markdown while making the required tool call short and isolated. Incidental prose does not invalidate a response containing exactly one valid decision call and no other tools. Successful internal control calls are hidden from transcript presentation and terminate the decision turn without an acknowledgement round trip.
 

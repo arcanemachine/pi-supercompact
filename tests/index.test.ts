@@ -54,7 +54,14 @@ function settingsObject(config: string | undefined): unknown {
 }
 
 function createHarness(options: HarnessOptions = {}) {
-  const globalSettings = settingsObject(options.globalConfig);
+  const globalSettings = settingsObject(options.globalConfig) as any;
+  // These tests are about the workflow around the summary, not its check.
+  if (globalSettings && typeof globalSettings === "object") {
+    const namespace = globalSettings["pi-supercompact"] ?? {};
+    if (typeof namespace === "object" && !Array.isArray(namespace)) {
+      globalSettings["pi-supercompact"] = { checkSummary: false, ...namespace };
+    }
+  }
   const projectSettings = settingsObject(options.projectConfig);
   const manager = {
     drainErrors: vi.fn(() => options.settingsErrors ?? []),
@@ -801,6 +808,7 @@ describe("configuration and live-session permission", () => {
         forceAtPercent: 90,
       },
       reviewSections: false,
+      checkSummary: true,
     });
   });
 
@@ -829,6 +837,7 @@ describe("configuration and live-session permission", () => {
         forceAtPercent: 90,
       },
       reviewSections: true,
+      checkSummary: true,
     });
   });
 
@@ -877,6 +886,7 @@ describe("configuration and live-session permission", () => {
         forceAtPercent: 90,
       },
       reviewSections: false,
+      checkSummary: true,
     });
   });
 
@@ -2666,16 +2676,36 @@ describe("preserved workflow regressions", () => {
       expect(beforeCompact(harness)).toBeUndefined();
     });
 
-    it.each(["## State\nNo action.", "## State\nEmpty.\n\n## Next action\n"])(
-      "leaves the summary to Pi without a next action: %j",
-      async (text) => {
-        const harness = await startCompacting(text);
-        expect(beforeCompact(harness)).toBeUndefined();
-        expect(complete(harness, "Pi's summary").content).toContain(
-          text.trim(),
-        );
-      },
-    );
+    it.each([
+      "## Next action\n- Run it.",
+      "## Next action: Run it.",
+      "### **Next action**\nRun it.",
+      "- Next action\n  - Run it.",
+      "- Next action: Run it.",
+      "- **Next action:** Run it.",
+      "**Next action**\n\nRun it.",
+      "9. Next action\nRun it.",
+    ])("finds the next action in %j", async (ending) => {
+      const text = `- Current state: done.\n${ending}`;
+      const harness = await startCompacting(text);
+
+      expect(beforeCompact(harness).compaction.summary).toBe(text);
+      expect(complete(harness, text).content).toMatch(
+        /Next action:\n\n(?:- )?Run it\.$/,
+      );
+    });
+
+    it.each([
+      "## State\nNo action.",
+      "## State\nEmpty.\n\n## Next action\n",
+      "- The next action is unclear.",
+      "Next actions were discussed.",
+      "- Next action items are open.",
+    ])("leaves the summary to Pi without a next action: %j", async (text) => {
+      const harness = await startCompacting(text);
+      expect(beforeCompact(harness)).toBeUndefined();
+      expect(complete(harness, "Pi's summary").content).toContain(text.trim());
+    });
 
     it("restores the full summary when another one was used", async () => {
       const harness = await startCompacting(summary);
