@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.17.0 - 2026-12-31
 
 - Tell the agent whether it may compact by itself: with its first message, and whenever that changes.
 - Summaries name what was not tested, and do not pass off an agent's proposal as the user's decision.
