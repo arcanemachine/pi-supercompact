@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Replace a section while the agent works, before its next step, instead of waiting until it has finished.
+- After `/supercompact section --agent`, the agent goes on by itself. It no longer needs a nudge when it has stopped before the summary was applied.
+- Add `/supercompact section --undo`, which brings back the last compacted section and keeps everything that came later.
+
 ## 0.14.0 - 2026-12-31
 
 - Check the summary of a full supercompaction against the conversation before it is used, as for sections. If you write something meanwhile, supercompaction starts over after the agent's reply. Set `checkSummary` to `false` to turn the check off.

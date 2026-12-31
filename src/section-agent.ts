@@ -9,6 +9,9 @@ import { formatTokens } from "./section-picker.js";
 
 const MAX_LISTED_TEXT = 80;
 
+export const GO_ON_MESSAGE =
+  "The section you picked is compacted. Go on with authorized, unfinished work. If there is none, say so in one line.";
+
 /** The rows that the agent can pick from. It knows them by their position, from 1. */
 export function listUserRows({ rows }: SectionRows): number[] {
   return rows.flatMap((row, index) => (row.role === "user" ? [index] : []));

@@ -43,6 +43,7 @@ pi -e ./src/index.ts
 /supercompact force [-c|--continue|-s|--stop] [extra context]
 /supercompact section [instructions]
 /supercompact section --agent [hint]
+/supercompact section --undo
 /supercompact agent-driven-allow
 /supercompact agent-driven-allow-once
 /supercompact agent-driven-deny
@@ -122,7 +123,7 @@ The side conversations use the session's model and its prompt cache, cannot run 
 1. Mark a message with `Enter`, then move up or down to the other end of the section and press `Enter` again. To compact one message and the agent's response, don't move. `Home` and `End` take in everything before or after. The agent's responses to the selected messages are included, unless you list its messages to pick them one by one.
 2. One side conversation writes the summary, and another checks it against the original messages. They settle the checker's points in up to three rounds.
    You can keep working meanwhile: a line above the input shows how far they are, and `/supercompact abort` cancels them.
-3. When they agree, the summary replaces the section. If the agent is responding, that waits until it has finished.
+3. When they agree, the summary replaces the section. If the agent is working, that happens before its next step.
 
 If they do not agree, nothing is replaced yet. Run `/supercompact section` again to see what is still disputed, together with the section's first and last message and its size before and after. You can then apply the summary, read or edit it first, or discard it. `Escape` keeps it for later. To decide about every summary this way, set [`reviewSections`](#configuration) to `true`.
 
@@ -130,7 +131,7 @@ Afterwards, a `[section compacted]` row shows the result. `Ctrl+O` opens the sum
 
 The list first shows how full the context was at each message. Once one is marked, it shows how large the section would be if it ended at each of the others. `Tab` also lists the agent's messages, to start or stop within a long run; each then counts by itself. Token counts are estimates: characters / 4, scaled so that the whole conversation matches the context size that the provider last reported.
 
-The original messages stay in the session and on screen, and only the model stops seeing them. In saved sessions, the summary tells the agent where to look them up if a detail is missing. To get them back, use `/tree` to go to a point before the compaction. Commands you ran with `!`, branch summaries, and an earlier compaction summary are not replaced.
+The original messages stay in the session and on screen, and only the model stops seeing them. In saved sessions, the summary tells the agent where to look them up if a detail is missing. To get them back, see [below](#bring-back-a-section). Commands you ran with `!`, branch summaries, and an earlier compaction summary are not replaced.
 
 Both side conversations use the session's model and its prompt cache, cannot run tools, and leave only their token usage in the session. They see the conversation as it was when you picked the section. What you add later stays as it is. If the section itself is gone by then, for example after `/tree` or a full compaction, nothing is replaced. A summary that is not applied yet is lost when the session ends or on `/reload`. If `/tree` is open while a section is replaced, it still shows the conversation as it was: choosing your old position goes back to before the compaction. The next request after a section compaction is cached only up to the section, so small sections are rarely worth it.
 
@@ -141,9 +142,17 @@ Both side conversations use the session's model and its prompt cache, cannot run
 /supercompact section --agent the debugging part
 ```
 
-The agent gets a list of your messages with their sizes, and your hint if you give one. If the choice is clear, it picks a finished part and tells you which. If not, it asks you first. The rest works as above: the summary is written and checked in the background once its turn ends, and then applied. `/supercompact abort` cancels it at any point.
+The agent gets a list of your messages with their sizes, and your hint if you give one. If the choice is clear, it picks a finished part and tells you which. If not, it asks you first. The rest works as above, and the agent can go on working meanwhile. If it has stopped by the time the summary is applied, it is told to go on with unfinished work. `/supercompact abort` cancels it at any point.
 
 The agent cannot do this unless you run the command. `agent-driven-allow` and the other permissions below cover only full supercompaction. The agent picks among whole messages of yours, each with all its responses. To split a long run, pick the section yourself.
+
+### Bring back a section
+
+```text
+/supercompact section --undo
+```
+
+`--undo` gives the agent the original messages of the last compacted section again. Run it again for the one before. Unlike going back with `/tree`, it keeps everything that came later. It does not work once a full compaction has replaced the messages.
 
 ### Allow one agent-driven request
 

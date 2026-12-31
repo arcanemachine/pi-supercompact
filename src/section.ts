@@ -9,6 +9,7 @@ import {
 type ContextMessage = ContextEvent["messages"][number];
 
 export const SECTION_MARKER_TYPE = "pi-supercompact:section";
+export const UNDO_MARKER_TYPE = "pi-supercompact:section-undo";
 
 const SUMMARY_NOTE =
   "Summary of a compacted section of this conversation. It replaces the original messages.";
@@ -48,6 +49,18 @@ export interface SectionPick extends SectionRange {
 export interface SectionSize {
   before: number;
   after: number;
+}
+
+type ContextEditContent = NonNullable<
+  Parameters<SessionManager["appendContextEdit"]>[1]
+>["content"];
+
+/** Left by an undo. */
+export interface UndoMarker extends SectionSize {
+  from: string;
+  to?: string;
+  /** The entry with the undone section's marker. */
+  markerId: string;
 }
 
 export interface SectionMarker extends SectionSize {
@@ -252,22 +265,58 @@ export function getSectionEditor(
     : undefined;
 }
 
+/** Null hides the entry from the model. */
+export interface SectionEdit {
+  targetId: string;
+  replacement: { content: ContextEditContent } | null;
+}
+
+/** Edits, with an entry after them that says what they did. */
+export interface SectionChange<Marker = SectionMarker | UndoMarker> {
+  edits: SectionEdit[];
+  markerType: string;
+  marker: Marker;
+}
+
+export function buildSectionChange(
+  marker: SectionMarker,
+  replacement: string,
+): SectionChange<SectionMarker> {
+  const [first, ...others] = marker.entryIds;
+  if (!first) throw new Error("The section has nothing to replace.");
+  return {
+    edits: [
+      { targetId: first, replacement: { content: replacement } },
+      ...others.map((targetId) => ({ targetId, replacement: null })),
+    ],
+    markerType: SECTION_MARKER_TYPE,
+    marker,
+  };
+}
+
+/** For a `turn_end` handler, which cannot write to the session itself. */
+export function toDrafts({ edits, markerType, marker }: SectionChange) {
+  return [
+    ...edits.map((edit) => ({ type: "context_edit" as const, ...edit })),
+    { type: "custom" as const, customType: markerType, data: marker },
+  ];
+}
+
 /**
  * Write the edits, but leave the conversation where it was. They count once the
  * session navigates to the returned entry, so a failure before that changes nothing.
  */
-export function prepareSectionEdits(
+export function writeSectionChange(
   editor: SectionEditor,
-  marker: SectionMarker,
-  replacement: string,
+  { edits, markerType, marker }: SectionChange,
 ): string {
   const leafId = editor.getLeafId();
-  const [first, ...others] = marker.entryIds;
-  if (!leafId || !first) throw new Error("The section has nothing to replace.");
+  if (!leafId) throw new Error("The session is empty.");
   try {
-    editor.appendContextEdit(first, { content: replacement });
-    for (const id of others) editor.appendContextEdit(id, null);
-    return editor.appendCustomEntry(SECTION_MARKER_TYPE, marker);
+    for (const { targetId, replacement } of edits) {
+      editor.appendContextEdit(targetId, replacement);
+    }
+    return editor.appendCustomEntry(markerType, marker);
   } finally {
     editor.branch(leafId);
   }

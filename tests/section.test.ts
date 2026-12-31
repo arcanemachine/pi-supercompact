@@ -11,7 +11,8 @@ import {
   getSectionEditor,
   getTokenScale,
   measureSection,
-  prepareSectionEdits,
+  buildSectionChange,
+  writeSectionChange,
   SECTION_MARKER_TYPE,
   sumTokens,
 } from "../src/section.js";
@@ -234,6 +235,12 @@ describe("section ranges", () => {
   });
 });
 
+const writeSection = (
+  editor: Parameters<typeof writeSectionChange>[0],
+  marker: Parameters<typeof buildSectionChange>[0],
+  replacement: string,
+) => writeSectionChange(editor, buildSectionChange(marker, replacement));
+
 describe("section edits", () => {
   function createEditableSession() {
     const { session, ids } = createSession([
@@ -266,7 +273,7 @@ describe("section edits", () => {
     const leafId = session.getLeafId();
     const context = readContext(session);
 
-    prepareSectionEdits(session, marker, "what happened");
+    writeSection(session, marker, "what happened");
 
     expect(session.getLeafId()).toBe(leafId);
     expect(readContext(session)).toEqual(context);
@@ -276,7 +283,7 @@ describe("section edits", () => {
     const { session, marker } = createEditableSession();
     const context = readContext(session);
 
-    session.branch(prepareSectionEdits(session, marker, "what happened"));
+    session.branch(writeSection(session, marker, "what happened"));
 
     const edited = readContext(session);
     expect(edited).toHaveLength(5);
@@ -291,7 +298,7 @@ describe("section edits", () => {
   it("keeps the original messages in the session", () => {
     const { session, ids, marker } = createEditableSession();
 
-    session.branch(prepareSectionEdits(session, marker, "what happened"));
+    session.branch(writeSection(session, marker, "what happened"));
 
     expect(JSON.stringify(session.getEntry(ids[4]))).toContain("80417");
     expect(session.getLeafEntry()).toMatchObject({
@@ -317,7 +324,7 @@ describe("section edits", () => {
       after: 10,
     };
 
-    session.branch(prepareSectionEdits(session, marker, "read a: one"));
+    session.branch(writeSection(session, marker, "read a: one"));
 
     const { messages } = session.buildSessionProjection();
     expect(messages.map((message) => message.role)).toEqual([
@@ -330,7 +337,7 @@ describe("section edits", () => {
 
   it("compacts a section that holds an earlier summary", () => {
     const { session, marker } = createEditableSession();
-    session.branch(prepareSectionEdits(session, marker, "first summary"));
+    session.branch(writeSection(session, marker, "first summary"));
     const { rows } = readRows(session);
     const entryIds = getReplacedEntryIds(rows, {
       first: 0,
@@ -338,7 +345,7 @@ describe("section edits", () => {
     });
 
     session.branch(
-      prepareSectionEdits(session, { ...marker, entryIds }, "second summary"),
+      writeSection(session, { ...marker, entryIds }, "second summary"),
     );
 
     const context = readContext(session);
@@ -351,7 +358,7 @@ describe("section edits", () => {
     const leafId = session.getLeafId();
 
     expect(() =>
-      prepareSectionEdits(
+      writeSection(
         session,
         { ...marker, entryIds: [marker.entryIds[0], "missing"] },
         "what happened",

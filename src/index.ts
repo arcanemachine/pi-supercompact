@@ -9,6 +9,7 @@ import {
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionContext,
+  type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
   Box,
@@ -22,18 +23,29 @@ import { Type } from "typebox";
 import { openClaudeBridgeSession } from "./claude-bridge.js";
 import {
   buildReplacementText,
+  buildSectionChange,
   buildSectionRows,
   getReplacedEntryIds,
   getSectionEditor,
   getTokenScale,
   measureSection,
-  prepareSectionEdits,
   SECTION_MARKER_TYPE,
+  toDrafts,
+  UNDO_MARKER_TYPE,
+  writeSectionChange,
+  type SectionChange,
   type SectionMarker,
   type SectionPick,
   type SectionRows,
+  type UndoMarker,
 } from "./section.js";
-import { buildPickRequest, listUserRows, readPick } from "./section-agent.js";
+import {
+  buildPickRequest,
+  GO_ON_MESSAGE,
+  listUserRows,
+  readPick,
+} from "./section-agent.js";
+import { buildUndoChange } from "./section-undo.js";
 import {
   buildSectionConfirmation,
   describeEnds,
@@ -64,6 +76,9 @@ const STATUS_KEY = "pi-supercompact";
 const SECTION_WIDGET_KEY = "pi-supercompact:section";
 const CHECK_WIDGET_KEY = "pi-supercompact:check";
 const CLAUDE_BRIDGE_PROVIDER = "claude-bridge";
+const SECTION_APPLIED = "Section compacted. The agent now sees the summary.";
+const SECTION_IS_GONE =
+  "The section was not compacted: it has changed or is gone.";
 const SECTION_NEEDS_IDLE =
   "Wait for the agent to finish before compacting a section.";
 const LEGACY_SUMMARY_PLACEHOLDER =
@@ -74,7 +89,7 @@ const DEFAULT_FORCE_AT_PERCENT = 90;
 const INVALID_THRESHOLDS_MESSAGE =
   "automatic supercompact thresholds must be between 0 and 100, with prepareAtPercent below forceAtPercent";
 const USAGE =
-  "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | section --agent [hint] | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]";
+  "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | section --agent [hint] | section --undo | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]";
 
 const SESSION_ENDED = new Error("The session ended.");
 
@@ -599,7 +614,6 @@ function staticComponent(lines: string[]) {
 /** The user asked the agent to pick a section, and it has not done so yet. */
 interface SectionRequest {
   state: "picking";
-  requestId: string;
   ctx: ExtensionCommandContext;
   source: SectionRows;
 }
@@ -611,8 +625,8 @@ interface SectionJob {
    * user, and `waiting` for the agent to finish.
    */
   state: "queued" | "summarizing" | "review" | "waiting" | "applying";
-  /** Present when the agent picked it. */
-  requestId?: string;
+  /** The agent picked it, and is told to go on if it has stopped by then. */
+  agentGoesOn: boolean;
   /** Only the context of a command can apply it. */
   ctx: ExtensionCommandContext;
   source: SectionRows;
@@ -851,6 +865,7 @@ export function buildContinuationMessage(
 }
 
 type ContextMessage = ContextEvent["messages"][number];
+type Theme = ExtensionContext["ui"]["theme"];
 type CustomContextMessage = Extract<ContextMessage, { role: "custom" }>;
 
 function isPreparationRequestMessage(
@@ -991,24 +1006,31 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return staticComponent(message ? [message] : []);
   });
 
-  // Looks like Pi's own row for a compaction.
+  // Like Pi's own row for a compaction.
+  const renderSectionRow = (
+    title: string,
+    marker: SectionMarker | UndoMarker,
+    theme: Theme,
+  ): Box => {
+    const box = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+    const addText = (text: string) => box.addChild(new Text(text, 0, 0));
+    addText(theme.fg("customMessageLabel", theme.bold(title)));
+    box.addChild(new Spacer(1));
+    addText(theme.fg("customMessageText", describeSizes(marker)));
+    addText(
+      theme.fg(
+        "customMessageText",
+        describeEnds(marker.from, marker.to).join("\n"),
+      ),
+    );
+    return box;
+  };
+
   pi.registerEntryRenderer<SectionMarker>(
     SECTION_MARKER_TYPE,
     ({ data: marker }, { expanded, keyHint }, theme) => {
       if (!marker) return undefined;
-      const box = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
-      const addText = (text: string) =>
-        box.addChild(new Text(theme.fg("customMessageText", text), 0, 0));
-      box.addChild(
-        new Text(
-          theme.fg("customMessageLabel", theme.bold("[section compacted]")),
-          0,
-          0,
-        ),
-      );
-      box.addChild(new Spacer(1));
-      addText(describeSizes(marker));
-      addText(describeEnds(marker.from, marker.to).join("\n"));
+      const box = renderSectionRow("[section compacted]", marker, theme);
       if (marker.summary) {
         box.addChild(new Spacer(1));
         box.addChild(
@@ -1025,6 +1047,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       }
       return box;
     },
+  );
+
+  pi.registerEntryRenderer<UndoMarker>(
+    UNDO_MARKER_TYPE,
+    ({ data: marker }, _options, theme) =>
+      marker && renderSectionRow("[section restored]", marker, theme),
   );
 
   let request: SupercompactRequest | undefined;
@@ -1046,6 +1074,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   let confirmationAbortController: AbortController | undefined;
   let confirmationRevoked = false;
   let sectionJob: SectionRequest | SectionJob | undefined;
+  /** The hidden message to the agent about a section that is still in use. */
+  let sectionMessageId: string | undefined;
   let reviewSections = false;
   let checkSummary = true;
   let replacedSystemPrompt: ContextMessage | undefined;
@@ -1754,14 +1784,14 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
             : "Only the user can start this, with /supercompact section --agent.",
         );
       }
-      const { requestId, ctx, source } = sectionJob;
+      const { ctx, source } = sectionJob;
       const pick = readPick(source, params.from, params.to);
       sectionJob = {
         ...createSectionJob(source, pick, params.instructions ?? "", ctx),
         state: "queued",
-        requestId,
+        agentGoesOn: true,
       };
-      showSectionProgress(ctx, "waiting for the agent to finish");
+      showSectionProgress(ctx, "waiting for the agent's next step");
       const { rows } = source;
       const ends = [pick.first, ...(pick.first === pick.end ? [] : [pick.end])]
         .map((row) => `"${previewWords(rows[row].text)}"`)
@@ -1770,7 +1800,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         content: [
           {
             type: "text",
-            text: `Compacting ${pick.description}: ${ends}. It runs in the background after this turn; do not wait for it.`,
+            text: `Compacting ${pick.description}: ${ends}. It runs in the background and is applied by itself. Go on with your work meanwhile; do not wait for it.`,
           },
         ],
         details: undefined,
@@ -2182,10 +2212,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       preparationGrant && (request || !preparationGrant.consumed)
         ? preparationGrant.id
         : undefined;
-    const activeSectionRequestId =
-      sectionJob?.state === "picking" || sectionJob?.state === "queued"
-        ? sectionJob.requestId
-        : undefined;
     const preserveActiveDecisionArtifacts =
       request?.phase === "awaiting-decision";
 
@@ -2233,7 +2259,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       }
 
       if (isSectionRequestMessage(message)) {
-        if (requestIdFromDetails(message.details) === activeSectionRequestId) {
+        if (requestIdFromDetails(message.details) === sectionMessageId) {
           messages.push(message);
         } else {
           changed = true;
@@ -2351,7 +2377,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("turn_end", (_event, ctx) => {
+  pi.on("turn_end", (event, ctx) => {
+    if (event.outcome === "completed") startQueuedSection();
+    const applied = applyDuringRun(event);
+    // The context size below is still the old one.
+    if (applied) return applied;
+
     if (!automaticEnabled()) return;
     const usage = ctx.getContextUsage();
     if (!usage || usage.tokens === null || usage.percent === null) return;
@@ -2530,6 +2561,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_settled", (_event, ctx) => {
+    if (sectionJob?.state !== "picking") sectionMessageId = undefined;
     continueWaitingSection();
     if (!request) return;
 
@@ -2972,6 +3004,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     if (!sectionJob) return false;
     if (sectionJob.state !== "picking") sectionJob.controller.abort(reason);
     sectionJob = undefined;
+    // During a run, a change of what was sent would miss the prompt cache.
+    if (ctx.isIdle()) sectionMessageId = undefined;
     ctx.ui.setWidget(SECTION_WIDGET_KEY, undefined);
     return true;
   };
@@ -2996,6 +3030,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     type?: "error",
   ): void => {
     job.state = "review";
+    job.agentGoesOn = false;
     job.ctx.ui.setWidget(SECTION_WIDGET_KEY, [
       "Section ready: run /supercompact section to check and apply it",
     ]);
@@ -3218,64 +3253,107 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       (preparationGrant && !preparationGrant.consumed),
     );
 
-  /** Apply the summary now, or once the agent has finished. */
+  const canStillReplace = ({ entryIds, ctx }: SectionJob): boolean => {
+    const current = new Set(
+      readSectionRows(ctx).rows.flatMap((row) => row.replaceableEntryIds),
+    );
+    return entryIds.every((id) => current.has(id));
+  };
+
+  const buildJobChange = (
+    job: SectionJob,
+    summary: string,
+  ): SectionChange<SectionMarker> => {
+    const { pick, entryIds, ctx } = job;
+    const { rows } = job.source;
+    const { replacement, size } = measureJob(job, summary, ctx);
+    const isOneMessage = pick.first === pick.end;
+    return buildSectionChange(
+      {
+        ...size,
+        from: previewWords(rows[pick.first].text),
+        to: isOneMessage ? undefined : previewWords(rows[pick.end].text),
+        entryIds,
+        summary,
+      },
+      replacement,
+    );
+  };
+
+  /** Make a change count in an idle session. Returns what went wrong, if anything. */
+  const navigateToChange = async (
+    ctx: ExtensionCommandContext,
+    buildChange: () => SectionChange,
+  ): Promise<string | undefined> => {
+    try {
+      const editor = getSectionEditor(ctx.sessionManager);
+      if (!editor) return "this version of Pi cannot do that.";
+      const { cancelled } = await ctx.navigateTree(
+        writeSectionChange(editor, buildChange()),
+      );
+      return cancelled ? "another extension prevented it." : undefined;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  };
+
+  /**
+   * Apply a finished summary between two requests of a run. After the last turn
+   * it is left to `agent_settled`: the agent may have to be told to go on.
+   */
+  const applyDuringRun = (event: TurnEndEvent) => {
+    const job = sectionJob;
+    if (
+      job?.state !== "waiting" ||
+      !job.summary ||
+      event.outcome !== "completed" ||
+      event.toolResults.length === 0 ||
+      supercompactionIsActive()
+    ) {
+      return undefined;
+    }
+    const isThere = canStillReplace(job);
+    const change = isThere ? buildJobChange(job, job.summary.text) : undefined;
+    dropSectionJob(job.ctx);
+    notify(
+      job.ctx,
+      change ? SECTION_APPLIED : SECTION_IS_GONE,
+      change ? "info" : "warning",
+    );
+    return change && { entries: [...event.entries, ...toDrafts(change)] };
+  };
+
+  /** Apply the summary now, or once the agent has finished a step. */
   const applySection = async (
     job: SectionJob,
     summary: SettledSummary,
   ): Promise<void> => {
-    const { ctx, pick, entryIds } = job;
-    const { rows } = job.source;
+    const { ctx } = job;
     const wait = () => {
       job.state = "waiting";
-      showSectionProgress(ctx, "waiting for the agent to finish");
+      showSectionProgress(ctx, "waiting for the agent's next step");
     };
     if (!ctx.isIdle() || supercompactionIsActive()) {
       wait();
       return;
     }
 
-    const editor = getSectionEditor(ctx.sessionManager);
-    const current = new Set(
-      readSectionRows(ctx).rows.flatMap((row) => row.replaceableEntryIds),
-    );
-    if (!editor || !entryIds.every((id) => current.has(id))) {
+    if (!canStillReplace(job)) {
       dropSectionJob(ctx);
-      notify(
-        ctx,
-        "The section was not compacted: it has changed or is gone.",
-        "warning",
-      );
+      notify(ctx, SECTION_IS_GONE, "warning");
       return;
     }
 
     job.state = "applying";
-    let problem: string | undefined;
-    try {
-      const { replacement, size } = measureJob(job, summary.text, ctx);
-      const markerId = prepareSectionEdits(
-        editor,
-        {
-          ...size,
-          from: previewWords(rows[pick.first].text),
-          to:
-            pick.first === pick.end
-              ? undefined
-              : previewWords(rows[pick.end].text),
-          entryIds,
-          summary: summary.text,
-        },
-        replacement,
-      );
-      const { cancelled } = await ctx.navigateTree(markerId);
-      if (cancelled) problem = "another extension prevented it.";
-    } catch (error) {
-      problem = error instanceof Error ? error.message : String(error);
-    }
+    const problem = await navigateToChange(ctx, () =>
+      buildJobChange(job, summary.text),
+    );
     if (sectionJob !== job) return;
     if (!problem) {
       dropSectionJob(ctx);
       // Takes the place of Pi's "Navigated to selected point".
-      notify(ctx, "Section compacted. The agent now sees the summary.");
+      notify(ctx, SECTION_APPLIED);
+      if (job.agentGoesOn) sendSectionMessage(GO_ON_MESSAGE);
     } else if (!ctx.isIdle()) {
       // A turn started at the same moment.
       wait();
@@ -3288,6 +3366,13 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
   };
 
+  /** Not during a turn: the conversation would end in a call without a result. */
+  const startQueuedSection = (): void => {
+    if (sectionJob?.state !== "queued" || supercompactionIsActive()) return;
+    sectionJob.state = "summarizing";
+    void summarizeInBackground(sectionJob);
+  };
+
   const continueWaitingSection = (): void => {
     const job = sectionJob;
     if (job?.state !== "waiting" && job?.state !== "queued") return;
@@ -3296,13 +3381,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       if (sectionJob !== job) return;
       if (job.state === "waiting" && job.summary) {
         void applySection(job, job.summary);
-      } else if (
-        job.state === "queued" &&
-        job.ctx.isIdle() &&
-        !supercompactionIsActive()
-      ) {
-        job.state = "summarizing";
-        void summarizeInBackground(job);
+      } else if (job.state === "queued" && job.ctx.isIdle()) {
+        startQueuedSection();
       }
     });
   };
@@ -3379,6 +3459,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     source,
     pick,
     entryIds: getReplacedEntryIds(source.rows, pick),
+    agentGoesOn: false,
     instructions,
     controller: new AbortController(),
   });
@@ -3427,6 +3508,20 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     void summarizeInBackground(job);
   };
 
+  /** Hidden, and in the agent's context until the run is over that it starts. */
+  const sendSectionMessage = (content: string): void => {
+    sectionMessageId = createId();
+    pi.sendMessage(
+      {
+        customType: SECTION_REQUEST_TYPE,
+        content,
+        display: false,
+        details: { requestId: sectionMessageId },
+      },
+      { triggerTurn: true },
+    );
+  };
+
   /** The agent answers with its tool, now or after it has asked the user. */
   const letAgentPickSection = (
     hint: string,
@@ -3441,22 +3536,13 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       return;
     }
 
-    const requestId = createId();
-    sectionJob = { state: "picking", requestId, ctx, source };
+    sectionJob = { state: "picking", ctx, source };
     // No spinner: it may be waiting for the user.
     ctx.ui.setWidget(SECTION_WIDGET_KEY, [
       "The agent is picking a section (/supercompact abort to cancel)",
     ]);
     try {
-      pi.sendMessage(
-        {
-          customType: SECTION_REQUEST_TYPE,
-          content: buildPickRequest(source, hint),
-          display: false,
-          details: { requestId },
-        },
-        { triggerTurn: true },
-      );
+      sendSectionMessage(buildPickRequest(source, hint));
     } catch (error) {
       dropSectionJob(ctx);
       notify(
@@ -3509,6 +3595,31 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
   };
 
+  const undoSection = async (ctx: ExtensionCommandContext): Promise<void> => {
+    if (!ctx.isIdle() || supercompactionIsActive()) {
+      notify(
+        ctx,
+        "Wait for the agent to finish before bringing back a section.",
+        "error",
+      );
+      return;
+    }
+    const problem = await navigateToChange(ctx, () => {
+      const { entries } = ctx.sessionManager.buildSessionProjection();
+      return buildUndoChange(
+        ctx.sessionManager.getBranch(),
+        new Set(entries.map(({ sourceEntry }) => sourceEntry.id)),
+      );
+    });
+    notify(
+      ctx,
+      problem
+        ? `Nothing was brought back: ${problem}`
+        : "Section restored. The agent sees its messages again.",
+      problem ? "error" : "info",
+    );
+  };
+
   const compactSection = async (
     args: string,
     ctx: ExtensionCommandContext,
@@ -3517,9 +3628,14 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     if (ctx.mode !== "tui") {
       notify(ctx, "Section compaction needs Pi's terminal interface.", "error");
     } else if (!sectionJob) {
-      if (agent) letAgentPickSection(agent[1]?.trim() ?? "", ctx);
+      if (args === "--undo") await undoSection(ctx);
+      else if (agent) letAgentPickSection(agent[1]?.trim() ?? "", ctx);
       else await pickSection(args, ctx);
-    } else if (sectionJob.state === "review" && sectionJob.summary && !agent) {
+    } else if (
+      sectionJob.state === "review" &&
+      sectionJob.summary &&
+      !args.startsWith("--")
+    ) {
       await confirmSection(sectionJob, sectionJob.summary);
     } else {
       const progress = {
@@ -3528,8 +3644,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         summarizing: "A section is still being summarized.",
         review:
           "An earlier section waits for you. To check it, run /supercompact section.",
-        waiting: "The summary is applied when the agent finishes.",
-        applying: "The summary is applied when the agent finishes.",
+        waiting: "The summary is applied at the agent's next step.",
+        applying: "The summary is applied at the agent's next step.",
       }[sectionJob.state];
       notify(ctx, `${progress} To cancel it, run /supercompact abort.`);
     }
@@ -3648,6 +3764,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
           value: "section --agent",
           label: "section --agent [hint]",
           description: "Let the agent pick the part to compact",
+        },
+        {
+          value: "section --undo",
+          description: "Bring back the last compacted section",
         },
         {
           value: "auto-enable",
