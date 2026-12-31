@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.1 - 2026-12-31
 
 - Say `round 1 of up to 3` while a section's summary is checked.
 
