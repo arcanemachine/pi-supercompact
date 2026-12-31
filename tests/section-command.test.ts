@@ -510,7 +510,9 @@ describe("section command", () => {
       expect.stringMatching(
         /^\S Compacting section: writing the summary… \(\/supercompact abort to cancel\)$/,
       ),
-      expect.stringMatching(/^\S Compacting section: checking the summary/),
+      expect.stringMatching(
+        /^\S Compacting section: checking the summary \(round 1 of up to 3\)/,
+      ),
     ]);
     expect(harness.readWidget()).toBeUndefined();
     const spinners = new Set(stop.mock.contexts);

@@ -251,7 +251,7 @@ export async function summarizeSection(
   onProgress("Writing the summary");
   let draft = await sendToWriter(buildWriterPrompt(section));
   for (let check = 1; ; check++) {
-    onProgress(`Checking the summary (${check} of at most ${MAX_CHECKS})`);
+    onProgress(`Checking the summary (round ${check} of up to ${MAX_CHECKS})`);
     const verdict = 'last line "Agreed" or "Not agreed"';
     const review =
       check === 1

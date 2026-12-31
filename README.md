@@ -111,7 +111,7 @@ If user input is required, the agent asks and waits. The one-off authorization r
 `section` replaces only a part of the conversation with a summary. Everything before and after it stays word for word, and nothing runs afterwards. Only you can start it. To leave the choice to the agent, see [below](#let-the-agent-pick-the-section).
 
 1. Mark a message with `Enter`, then move up or down to the other end of the section and press `Enter` again. To compact one message and the agent's response, don't move. `Home` and `End` take in everything before or after. The agent's responses to the selected messages are included, unless you list its messages to pick them one by one.
-2. One side conversation writes the summary, and another checks it against the original messages. They settle the checker's points in at most three checks.
+2. One side conversation writes the summary, and another checks it against the original messages. They settle the checker's points in up to three rounds.
    You can keep working meanwhile: a line above the input shows how far they are, and `/supercompact abort` cancels them.
 3. When they agree, the summary replaces the section. If the agent is responding, that waits until it has finished.
 
