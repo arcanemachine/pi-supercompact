@@ -110,7 +110,7 @@ function createHarness(
   disposeWidget = () => widget?.dispose?.();
   const appendUsage = vi.fn();
   const sendMessage = vi.fn((message: any, _options?: any) => {
-    if (!message.customType.startsWith("pi-supercompact:section-")) return;
+    if (!/:(section-|permission)/.test(message.customType)) return;
     session.appendCustomMessageEntry(
       message.customType,
       message.content,
@@ -1821,23 +1821,18 @@ describe("section command", () => {
 
     /** A run starts, and Pi saves what it is given. Returns the new line. */
     const startRun = (harness: ReturnType<typeof createHarness>) => {
-      const event = { systemPromptOptions: {} };
-      const message = harness
-        .emit("before_agent_start", event)
-        .find(Boolean)?.message;
       const { session } = harness;
+      const before = session.getEntries().length;
+      harness.emit("input", { text: "go", source: "interactive" });
+      const [entry, ...others] = session
+        .getEntries()
+        .slice(before)
+        .filter((added) => added.type === "custom_message");
+      expect(others).toEqual([]);
+      if (entry) expect(entry.display).toBe(false);
       session.appendMessage({ role: "user", content: "go", timestamp: 0 });
-      if (message) {
-        expect(message.display).toBe(false);
-        session.appendCustomMessageEntry(
-          message.customType,
-          message.content,
-          message.display,
-          message.details,
-        );
-      }
       session.appendMessage(assistant("done"));
-      return message?.content as string | undefined;
+      return entry?.content as string | undefined;
     };
 
     it.each([
@@ -1942,6 +1937,16 @@ describe("section command", () => {
       activeTools.pop();
       await harness.run("agent-driven-deny");
       expect(startRun(harness)).toContain("You may no longer");
+    });
+
+    it("waits for the next message when the agent is working", async () => {
+      const agent = { idle: true };
+      const harness = createHarness({ idle: () => agent.idle });
+      await harness.run("agent-driven-allow");
+      agent.idle = false;
+      expect(startRun(harness)).toBeUndefined();
+      agent.idle = true;
+      expect(startRun(harness)).toContain(NOW);
     });
 
     it("does not name tools that are not there", () => {

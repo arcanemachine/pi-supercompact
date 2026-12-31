@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Put the hidden line about the agent's permission before the user's message. After it, it was the last row in `/tree`, and picking it put its text into the editor.
+
 ## 0.17.0 - 2026-12-31
 
 - Tell the agent whether it may compact by itself: with its first message, and whenever that changes.

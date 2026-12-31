@@ -2534,10 +2534,16 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return messages && { messages };
   });
 
-  pi.on("before_agent_start", (event, ctx) => {
+  pi.on("before_agent_start", (event) => {
     runPromptOptions = event.systemPromptOptions;
+  });
+
+  // Before the user's message, so that this is still the last one in `/tree`.
+  // Picking the hidden message there would put its text into the editor.
+  pi.on("input", (_event, ctx) => {
+    if (!ctx.isIdle()) return;
     const message = createPermissionMessage(ctx);
-    return message && { message };
+    if (message) pi.sendMessage(message, { triggerTurn: false });
   });
 
   // The last event before a request, so it has the changes of other extensions.
