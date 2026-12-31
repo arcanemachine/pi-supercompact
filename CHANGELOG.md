@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 - 2026-12-31
 
 - Apply the summary of a section by itself when the writer and the checker agree, or once the agent has finished responding. If they do not agree, `/supercompact section` still asks. Set `reviewSections` to `true` to confirm every summary.
 - Show a spinner above the input while a section is compacted, instead of a status in the footer.
