@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.2 - 2026-12-31
 
 - Compact after `/supercompact run` when the next task waits for you. Some agents asked for your go instead, and did not compact.
 - Shorten the prompts for preparation, decision and summary by about a fifth to a third, without dropping a rule.
