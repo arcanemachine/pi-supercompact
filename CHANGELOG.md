@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.2 - 2026-12-31
+
+- After compacting sections by itself, an agent with nothing left to do repeats what it needs from you, or how things stand, instead of only saying that there is nothing to do.
+
 ## 0.18.1 - 2026-12-31
 
 - Fix a choice from an earlier sitting coming back when you resumed a session and then ran `/reload`: `agent-driven-allow`, `agent-driven-deny`, `auto-enable`, `auto-disable` and `status`. These choices are no longer saved in the session.

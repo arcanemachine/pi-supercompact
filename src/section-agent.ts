@@ -14,7 +14,7 @@ const SPLIT_TOKENS = 20_000;
 const KEPT_TOKENS = 20_000;
 
 export const GO_ON_MESSAGE =
-  "The sections you picked are summarized. Go on with authorized, unfinished work. If there is none, say so in one line.";
+  "The sections you picked are summarized. Go on with authorized, unfinished work. If there is none, the user now sees the compaction last: repeat in a few lines what you need from them, or how things stand.";
 
 /** The rows that the agent can pick from. It knows them by their position, from 1. */
 export function listRows({ rows }: SectionRows): number[] {
