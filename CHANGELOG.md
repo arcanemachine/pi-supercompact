@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.1 - 2026-12-31
 
 - Fix side conversations that sent the whole conversation again instead of reading it from the prompt cache, once another extension had left out or changed a message or the system prompt. In a long session, that could use up a quota within a minute.
 
