@@ -41,7 +41,7 @@ export function previewWords(text: string): string {
 }
 
 export function describeSizes({ before, after }: SectionSize): string {
-  return `~${formatTokens(before)} → ~${formatTokens(after)} tokens`;
+  return `~${formatTokens(before)} → ~${formatTokens(after)} tokens (estimated)`;
 }
 
 /** One line for a single message, which has no `to`. */
@@ -270,7 +270,10 @@ export class SectionPicker implements Component {
       ...lines,
       "",
       truncateToWidth(
-        theme.fg("muted", ` ${position + 1} of ${listed.length}`),
+        theme.fg(
+          "muted",
+          ` ${position + 1} of ${listed.length} · Token counts are estimates`,
+        ),
         width,
       ),
       truncateToWidth(

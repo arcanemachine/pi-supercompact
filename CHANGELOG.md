@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Write the summary of a section in the background, so you can keep working. Run `/supercompact section` again when the status says that it is ready. `/supercompact abort` cancels it.
+- Show the result as a `[section compacted]` row that opens the summary with `Ctrl+O`, and say that it worked instead of Pi's "Navigated to selected point".
+- Scale the token estimates to the context size that the provider reported, and say that they are estimates. Characters / 4 alone could be far too low.
+
 ## 0.10.0 - 2026-12-31
 
 - Pick a section in either direction: mark a message, then move up or down to the other end. The title says how many messages are selected, and whether the agent's responses are included.

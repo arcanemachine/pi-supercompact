@@ -46,7 +46,7 @@ function createPicker(rows = CONVERSATION, terminalRows = 40) {
       bold: (t: string) => t,
     } as any,
     { matches: (data: string, key: string) => KEYS[key] === data } as any,
-    { rows, tokensBeforeRows: 0 },
+    { rows, tokensBeforeRows: 0, scale: 1 },
     done,
   );
   return {
@@ -308,7 +308,7 @@ describe("section labels", () => {
 
     expect(text).toContain('From: "1 2 3 4 5 6 7 8 9 10…"');
     expect(text).toContain('To:   "short"');
-    expect(text).toContain("~9k → ~1k tokens");
+    expect(text).toContain("~9k → ~1k tokens (estimated)");
     expect(text).not.toContain("did not agree");
   });
 

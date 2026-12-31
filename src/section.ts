@@ -28,6 +28,8 @@ export interface SectionRows {
   rows: SectionRow[];
   /** What the model sees before the first row, such as a compaction summary. */
   tokensBeforeRows: number;
+  /** What the estimates were multiplied with. */
+  scale: number;
 }
 
 /** Row indexes, both included. */
@@ -53,6 +55,8 @@ export interface SectionMarker extends SectionSize {
   /** Absent when one message was picked. */
   to?: string;
   entryIds: string[];
+  /** Absent before 0.11.0. */
+  summary?: string;
 }
 
 function toSingleLine(text: string): string {
@@ -89,6 +93,21 @@ function canReplaceEntry(entry: ProjectedSessionEntry["sourceEntry"]): boolean {
 }
 
 /**
+ * How far characters / 4 is from the real size of this conversation, going by
+ * the context size that the provider reported.
+ */
+export function getTokenScale(
+  sentMessages: ContextMessage[],
+  contextTokens: number | null | undefined,
+): number {
+  const estimate = sentMessages.reduce(
+    (sum, message) => sum + estimateTokens(message),
+    0,
+  );
+  return contextTokens && estimate ? contextTokens / estimate : 1;
+}
+
+/**
  * List the messages that a section can start or end with. `visibleMessages` are
  * the ones a request really sends: the rest get no row and count no tokens, but
  * are replaced with the messages around them.
@@ -96,6 +115,7 @@ function canReplaceEntry(entry: ProjectedSessionEntry["sourceEntry"]): boolean {
 export function buildSectionRows(
   entries: ProjectedSessionEntry[],
   visibleMessages: ReadonlySet<ContextMessage>,
+  scale = 1,
 ): SectionRows {
   const rows: SectionRow[] = [];
   let tokensBeforeRows = 0;
@@ -103,7 +123,9 @@ export function buildSectionRows(
     const sent = messages.filter(
       (message) => message.role !== "system" && visibleMessages.has(message),
     );
-    const tokens = sent.reduce((sum, item) => sum + estimateTokens(item), 0);
+    const tokens = Math.round(
+      sent.reduce((sum, item) => sum + estimateTokens(item), 0) * scale,
+    );
     const [message] = sent;
     if (message?.role === "user" || message?.role === "assistant") {
       rows.push({
@@ -127,7 +149,7 @@ export function buildSectionRows(
       row.keptTokens += tokens;
     }
   }
-  return { rows, tokensBeforeRows };
+  return { rows, tokensBeforeRows, scale };
 }
 
 /** The last row of the section when `picked` stands for all rows up to the next listed one. */
@@ -163,9 +185,8 @@ export function buildReplacementText(
   return `[${note}]\n\n${summary.trim()}`;
 }
 
-/** Characters / 4 for both sizes, as Pi counts them. */
 export function measureSection(
-  rows: SectionRow[],
+  { rows, scale }: SectionRows,
   range: SectionRange,
   replacement: string,
 ): SectionSize {
@@ -174,7 +195,7 @@ export function measureSection(
     .reduce((sum, row) => sum + row.keptTokens, 0);
   return {
     before: sumTokens(rows, range),
-    after: kept + Math.ceil(replacement.length / 4),
+    after: kept + Math.ceil((replacement.length / 4) * scale),
   };
 }
 

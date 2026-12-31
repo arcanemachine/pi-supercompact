@@ -9,6 +9,7 @@ import {
   getLastRowOfPick,
   getReplacedEntryIds,
   getSectionEditor,
+  getTokenScale,
   measureSection,
   prepareSectionEdits,
   SECTION_MARKER_TYPE,
@@ -147,6 +148,24 @@ describe("section rows", () => {
     );
   });
 
+  it("makes the estimates add up to the context size when it is known", () => {
+    const { session } = createSession([
+      user("a question"),
+      assistant("x".repeat(4_000)),
+    ]);
+    const { entries, messages } = session.buildSessionProjection();
+
+    const scale = getTokenScale(messages, 5_000);
+
+    const { rows } = buildSectionRows(entries, new Set(messages), scale);
+    const total = rows.reduce((sum, r) => sum + r.tokens, 0);
+    expect(Math.abs(total - 5_000)).toBeLessThan(5);
+    for (const unknown of [null, undefined, 0]) {
+      expect(getTokenScale(messages, unknown)).toBe(1);
+    }
+    expect(getTokenScale([], 5_000)).toBe(1);
+  });
+
   it("starts after a compaction summary, which cannot be picked", () => {
     const { session, ids } = createSession([user("old"), user("kept")]);
     session.appendCompaction("a summary of what is old", ids[1], 100);
@@ -203,10 +222,11 @@ describe("section ranges", () => {
       user("x".repeat(4_000)),
       bashCommand("y".repeat(400)),
     ]);
-    const { rows } = readRows(session);
+    const source = readRows(session);
+    const { rows } = source;
     const range = { first: 0, last: 0 };
 
-    const short = measureSection(rows, range, "short");
+    const short = measureSection(source, range, "short");
 
     expect(short.before).toBe(sumTokens(rows, range));
     expect(short.after).toBeGreaterThan(rows[0].keptTokens);
