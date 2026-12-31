@@ -274,6 +274,28 @@ describe("check of a full summary", () => {
     expect(revision.text).toContain("wrong, it is 9090");
   });
 
+  it("continues from what was sent for the summary", async () => {
+    const harness = createHarness({ replies: [OBJECTED, REVISED, AGREED] });
+    await harness.run("force");
+    await harness.decide("stop");
+    const { messages } = harness.session.buildSessionProjection();
+    const added = {
+      role: "user",
+      content: "only in the request",
+      timestamp: 0,
+    };
+    harness.emit("context_with_system", { messages: [added, ...messages] });
+
+    await harness.write();
+
+    const [check, revision] = harness.requests;
+    for (const request of [check, revision]) {
+      expect(request.text).toContain("only in the request");
+    }
+    expect(check.text).not.toContain(SUMMARY_REQUEST);
+    expect(revision.text).toContain(SUMMARY_REQUEST);
+  });
+
   it("uses the corrected summary, and hides and drops the first one, also after a restart", async () => {
     const harness = createHarness({ replies: [OBJECTED, REVISED, AGREED] });
 

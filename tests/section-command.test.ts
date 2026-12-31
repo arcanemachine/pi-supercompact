@@ -333,27 +333,105 @@ describe("section command", () => {
     );
   });
 
-  it("uses the system prompt that another extension put in place", async () => {
-    const harness = createHarness();
-    const system = { role: "system", content: "replaced prompt", timestamp: 0 };
-    harness.emit("context_with_system", { messages: [system] });
+  describe("prompt cache", () => {
+    const readTexts = (messages: any[]) =>
+      messages.map(({ content }) =>
+        typeof content === "string" ? content : content[0].text,
+      );
+    /** What the model got, and then its answer. */
+    const sendRequest = (
+      harness: ReturnType<typeof createHarness>,
+      messages: any[],
+    ) => {
+      harness.emit("context_with_system", { messages });
+      harness.session.appendMessage(assistant("latest answer"));
+    };
 
-    await harness.summarize();
+    it("continues from what was sent, not from what the session holds", async () => {
+      const harness = createHarness();
+      const { messages } = harness.session.buildSessionProjection();
+      sendRequest(harness, [
+        { ...messages[0], content: "changed" },
+        messages[1],
+      ]);
 
-    expect(harness.requests[0].context.messages[0]).toEqual(system);
-  });
+      await harness.summarize();
 
-  it("does not use the system prompt of an earlier session", async () => {
-    const harness = createHarness();
-    const system = { role: "system", content: "replaced prompt", timestamp: 0 };
-    harness.emit("context_with_system", { messages: [system] });
-    harness.emit("session_start", { reason: "resume" });
+      expect(
+        readTexts(harness.requests[0].context.messages).slice(0, -1),
+      ).toEqual(["changed", "first answer", "latest answer"]);
+    });
 
-    await harness.summarize();
+    it("uses the system prompt that another extension forces", async () => {
+      const harness = createHarness();
+      const system = {
+        role: "system",
+        content: "base prompt",
+        toolsAdded: [{ name: "read", description: "", parameters: {} }],
+        timestamp: 0,
+      };
+      const systemPromptOptions: Record<string, unknown> = {};
+      harness.emit("before_agent_start", { systemPromptOptions });
+      // By an extension that is loaded later.
+      systemPromptOptions.forceSystemPrompt = "forced prompt";
+      sendRequest(harness, [system]);
 
-    expect(JSON.stringify(harness.requests[0].context.messages)).not.toContain(
-      "replaced prompt",
-    );
+      await harness.summarize();
+
+      const { messages } = harness.requests[0].context;
+      expect(messages[0]).toEqual({ ...system, content: "forced prompt" });
+      expect(readTexts(messages)).not.toContain("base prompt");
+    });
+
+    it("leaves other system messages as they were sent", async () => {
+      const harness = createHarness();
+      const forced = { forceSystemPrompt: "of an earlier run" };
+      harness.emit("before_agent_start", { systemPromptOptions: forced });
+      await harness.settle();
+      const system = ["changed prompt", "added later"].map((content) => ({
+        role: "system",
+        content,
+        timestamp: 0,
+      }));
+      sendRequest(harness, system);
+
+      await harness.summarize();
+
+      const { messages } = harness.requests[0].context;
+      expect(messages.slice(0, 2)).toEqual(system);
+    });
+
+    it.each([
+      [
+        "an edit",
+        (harness: ReturnType<typeof createHarness>) => {
+          const [first] = harness.session.getEntries();
+          harness.session.appendContextEdit(first.id, { content: "edited" });
+        },
+      ],
+      [
+        "/tree",
+        (harness: ReturnType<typeof createHarness>) =>
+          harness.session.branch(harness.session.getEntries()[5].id),
+      ],
+      [
+        "a new session",
+        (harness: ReturnType<typeof createHarness>) =>
+          harness.emit("session_start", { reason: "resume" }),
+      ],
+    ])("reads the session again after %s", async (_name, change) => {
+      const harness = createHarness();
+      harness.session.appendCustomMessageEntry("x:trigger", "", false);
+      sendRequest(harness, [{ role: "user", content: "old", timestamp: 0 }]);
+      change(harness);
+
+      await harness.summarize();
+
+      const texts = readTexts(harness.requests[0].context.messages);
+      expect(texts).not.toContain("old");
+      expect(texts).toContain("second request");
+      expect(texts).not.toContain("");
+    });
   });
 
   it("asks nothing when the writer and the checker agree", async () => {

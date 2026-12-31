@@ -5,6 +5,7 @@ import {
   getAgentDir,
   getMarkdownTheme,
   SettingsManager,
+  type BeforeAgentStartEvent,
   type ContextEvent,
   type ExtensionAPI,
   type ExtensionCommandContext,
@@ -21,6 +22,11 @@ import {
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { openClaudeBridgeSession } from "./claude-bridge.js";
+import {
+  applyForcedPrompt,
+  continueLastRequest,
+  type LastRequest,
+} from "./last-request.js";
 import {
   buildReplacementText,
   buildSectionChange,
@@ -1078,7 +1084,11 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   let sectionMessageId: string | undefined;
   let reviewSections = false;
   let checkSummary = true;
-  let replacedSystemPrompt: ContextMessage | undefined;
+  let lastRequest: LastRequest | undefined;
+  /** Shared by all extensions, so it has what later ones change, too. */
+  let runPromptOptions:
+    | BeforeAgentStartEvent["systemPromptOptions"]
+    | undefined;
   const abortedConfirmationIds = new Set<string>();
   const activeDecisionToolCallIds = new Set<string>();
 
@@ -2115,7 +2125,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   pi.on("session_start", (event, ctx) => {
     dropUnstartedSection(ctx);
     stopCheck(ctx, SESSION_ENDED);
-    replacedSystemPrompt = undefined;
+    lastRequest = undefined;
+    runPromptOptions = undefined;
     refreshLatestCompactionSummary(ctx);
     const canceledPreparation = Boolean(
       (preparationGrant && !preparationGrant.consumed) || confirmationId,
@@ -2162,7 +2173,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   pi.on("session_shutdown", (_event, ctx) => {
     dropSectionJob(ctx, SESSION_ENDED);
     stopCheck(ctx, SESSION_ENDED);
-    replacedSystemPrompt = undefined;
+    lastRequest = undefined;
+    runPromptOptions = undefined;
     latestCompactionSummaries = [];
     const canceledPreparation = Boolean(
       (preparationGrant && !preparationGrant.consumed) || confirmationId,
@@ -2343,14 +2355,19 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return messages && { messages };
   });
 
-  // Extensions can replace the whole system prompt of a run. Pi does not store
-  // that, so a side conversation needs a copy to share the prompt cache.
-  pi.on("context_with_system", (event) => {
-    const system = event.messages.filter(
-      (message) => message.role === "system",
-    );
-    replacedSystemPrompt =
-      system.length === 1 && system[0].content ? system[0] : undefined;
+  pi.on("before_agent_start", (event) => {
+    runPromptOptions = event.systemPromptOptions;
+  });
+
+  // The last event before a request, so it has the changes of other extensions.
+  pi.on("context_with_system", (event, ctx) => {
+    lastRequest = {
+      leafId: ctx.sessionManager.getLeafId(),
+      messages: applyForcedPrompt(
+        event.messages,
+        runPromptOptions?.forceSystemPrompt,
+      ),
+    };
   });
 
   pi.on("tool_call", (event) => {
@@ -2561,6 +2578,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_settled", (_event, ctx) => {
+    runPromptOptions = undefined;
     if (sectionJob?.state !== "picking") sectionMessageId = undefined;
     continueWaitingSection();
     if (!request) return;
@@ -3059,10 +3077,20 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return last < 0 ? undefined : rows[last + 1]?.text;
   };
 
-  /** The conversation as the model gets it. */
+  /**
+   * The conversation as the model got it. The session alone does not show what
+   * other extensions leave out or change, and any difference misses the cache.
+   */
   const readSentMessages = (ctx: ExtensionContext): ContextMessage[] => {
-    const { messages } = ctx.sessionManager.buildSessionProjection();
-    return removeWorkflowMessages(messages) ?? messages;
+    const { entries, messages } = ctx.sessionManager.buildSessionProjection();
+    const branch = ctx.sessionManager.getBranch();
+    const continued = continueLastRequest(lastRequest, branch, entries);
+    if (continued) return continued;
+    // After a reload or a change of the history. Extensions that start a turn with
+    // an empty message, such as pi-retry, keep it from the model.
+    return (removeWorkflowMessages(messages) ?? messages).filter(
+      (message) => message.role !== "custom" || message.content.length > 0,
+    );
   };
 
   /**
@@ -3077,14 +3105,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   ): { ask: AskModel; close: () => void } => {
     const { model, modelRegistry } = ctx;
     if (!model) throw new Error("No model is selected.");
-    const conversation = convertToLlm(
-      replacedSystemPrompt
-        ? [
-            replacedSystemPrompt,
-            ...sent.filter((message) => message.role !== "system"),
-          ]
-        : sent,
-    );
+    const conversation = convertToLlm(sent);
     const thinkingLevel = pi.getThinkingLevel();
     const sessionId = ctx.sessionManager.getSessionId();
     const sideSession =

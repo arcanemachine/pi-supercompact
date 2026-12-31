@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix side conversations that sent the whole conversation again instead of reading it from the prompt cache, once another extension had left out or changed a message or the system prompt. In a long session, that could use up a quota within a minute.
+
 ## 0.15.0 - 2026-12-31
 
 - Replace a section while the agent works, before its next step, instead of waiting until it has finished.
