@@ -13,7 +13,7 @@ export interface SectionDescription {
   messageBefore?: string;
   /** Absent when the section reaches the end of the conversation. */
   messageAfter?: string;
-  /** From the user. */
+  /** From whoever picked the section. */
   instructions?: string;
 }
 
@@ -48,7 +48,7 @@ function describeSection(section: SectionDescription): string {
     ...(section.instructions
       ? [
           "",
-          "The user's instructions for this summary:",
+          "Instructions for this summary:",
           "<instructions>",
           section.instructions,
           "</instructions>",

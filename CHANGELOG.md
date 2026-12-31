@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `/supercompact section --agent [hint]` lets the agent pick the section. If the choice is not clear, it asks you first. Only you can start it: this adds the tool `supercompact_section`, which refuses to work otherwise.
+
 ## 0.12.0 - 2026-12-31
 
 - Apply the summary of a section by itself when the writer and the checker agree, or once the agent has finished responding. If they do not agree, `/supercompact section` still asks. Set `reviewSections` to `true` to confirm every summary.

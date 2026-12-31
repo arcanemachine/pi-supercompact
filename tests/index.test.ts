@@ -25,6 +25,7 @@ const SESSION_PERMISSION_ENTRY_TYPE = "pi-supercompact:session-permission";
 const SESSION_AUTOMATIC_ENTRY_TYPE = "pi-supercompact:session-automatic";
 const DECISION_TOOL_NAME = "record_supercompact_decision";
 const AGENT_TOOL_NAME = "supercompact";
+const SECTION_TOOL_NAME = "supercompact_section";
 const PROJECT_CWD = "/workspace/test-project";
 
 interface HarnessOptions {
@@ -634,7 +635,7 @@ describe("commands and menu", () => {
     }
     expect(harness.pi.sendMessage).not.toHaveBeenCalled();
     expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]",
+      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | section --agent [hint] | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]",
       "error",
     );
   });
@@ -657,6 +658,11 @@ describe("commands and menu", () => {
           "section",
           "section [instructions]",
           "Pick a part of the conversation and compact only that",
+        ],
+        [
+          "section --agent",
+          "section --agent [hint]",
+          "Let the agent pick the part to compact",
         ],
         ["auto-enable", "auto-enable", "Enable automatic supercompaction"],
         ["auto-disable", "auto-disable", "Disable automatic supercompaction"],
@@ -748,7 +754,7 @@ describe("commands and menu", () => {
     }
     expect(harness.pi.sendMessage).not.toHaveBeenCalled();
     expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]",
+      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | section --agent [hint] | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | abort]",
       "error",
     );
   });
@@ -885,12 +891,13 @@ describe("configuration and live-session permission", () => {
     );
   });
 
-  it("9. missing config defaults to denied while both schemas stay active", async () => {
+  it("9. missing config defaults to denied while all schemas stay active", async () => {
     const harness = createHarness();
     expect(harness.activeTools()).toEqual([
       "read",
       "bash",
       DECISION_TOOL_NAME,
+      SECTION_TOOL_NAME,
       AGENT_TOOL_NAME,
     ]);
     await expect(confirmPreparation(harness)).rejects.toThrow(
@@ -3236,9 +3243,10 @@ describe("stable-schema runtime gates", () => {
   it("registers each tool once and never changes active tools", async () => {
     const harness = createHarness();
     const initialTools = harness.activeTools();
-    expect(harness.pi.registerTool).toHaveBeenCalledTimes(2);
+    expect(harness.pi.registerTool).toHaveBeenCalledTimes(3);
     expect(harness.registeredTools().map((tool) => tool.name)).toEqual([
       DECISION_TOOL_NAME,
+      SECTION_TOOL_NAME,
       AGENT_TOOL_NAME,
     ]);
 

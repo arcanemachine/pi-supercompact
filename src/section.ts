@@ -162,6 +162,33 @@ export function getLastRowOfPick(
   return (next ?? rowCount) - 1;
 }
 
+/** The section between two of the listed rows, in either order. */
+export function buildPick(
+  rows: SectionRow[],
+  listed: number[],
+  one: number,
+  other: number,
+): SectionPick {
+  const first = Math.min(one, other);
+  const end = Math.max(one, other);
+  const last = getLastRowOfPick(end, listed, rows.length);
+  const count = listed.filter((item) => item >= first && item <= end).length;
+  // Rows that are not listed are the agent's.
+  const responses = last - first + 1 > count ? " + agent responses" : "";
+  const isWhole = first === 0 && last === rows.length - 1;
+  return {
+    first,
+    end,
+    last,
+    description:
+      count === 1
+        ? `1 message${responses}`
+        : isWhole
+          ? "all messages"
+          : `${count} messages${responses}`,
+  };
+}
+
 export function sumTokens(rows: SectionRow[], range: SectionRange): number {
   return rows
     .slice(range.first, range.last + 1)

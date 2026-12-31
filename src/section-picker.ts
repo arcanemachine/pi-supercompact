@@ -6,7 +6,7 @@ import {
   type Component,
 } from "@earendil-works/pi-tui";
 import {
-  getLastRowOfPick,
+  buildPick,
   sumTokens,
   type SectionPick,
   type SectionRows,
@@ -113,26 +113,12 @@ export class SectionPicker implements Component {
   }
 
   private getPickTo(row: number): SectionPick {
-    const listed = this.getListedRows();
-    const other = this.marked ?? row;
-    const first = Math.min(row, other);
-    const end = Math.max(row, other);
-    const last = getLastRowOfPick(end, listed, this.source.rows.length);
-    const count = listed.filter((item) => item >= first && item <= end).length;
-    // Rows that are not listed are the agent's.
-    const responses = last - first + 1 > count ? " + agent responses" : "";
-    const isWhole = first === 0 && last === this.source.rows.length - 1;
-    return {
-      first,
-      end,
-      last,
-      description:
-        count === 1
-          ? `1 message${responses}`
-          : isWhole
-            ? "all messages"
-            : `${count} messages${responses}`,
-    };
+    return buildPick(
+      this.source.rows,
+      this.getListedRows(),
+      row,
+      this.marked ?? row,
+    );
   }
 
   private moveCursor(steps: number): void {

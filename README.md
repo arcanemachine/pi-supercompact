@@ -42,6 +42,7 @@ pi -e ./src/index.ts
 /supercompact run [-c|--continue|-s|--stop] [extra context]
 /supercompact force [-c|--continue|-s|--stop] [extra context]
 /supercompact section [instructions]
+/supercompact section --agent [hint]
 /supercompact agent-driven-allow
 /supercompact agent-driven-allow-once
 /supercompact agent-driven-deny
@@ -107,7 +108,7 @@ If user input is required, the agent asks and waits. The one-off authorization r
 /supercompact section keep the exact error messages
 ```
 
-`section` replaces only a part of the conversation with a summary. Everything before and after it stays word for word, and nothing runs afterwards. Only you can start it: agents have no tool for it.
+`section` replaces only a part of the conversation with a summary. Everything before and after it stays word for word, and nothing runs afterwards. Only you can start it. To leave the choice to the agent, see [below](#let-the-agent-pick-the-section).
 
 1. Mark a message with `Enter`, then move up or down to the other end of the section and press `Enter` again. To compact one message and the agent's response, don't move. `Home` and `End` take in everything before or after. The agent's responses to the selected messages are included, unless you list its messages to pick them one by one.
 2. One side conversation writes the summary, and another checks it against the original messages. They settle the checker's points in at most three checks.
@@ -123,6 +124,17 @@ The list first shows how full the context was at each message. Once one is marke
 The original messages stay in the session and on screen, and only the model stops seeing them. In saved sessions, the summary tells the agent where to look them up if a detail is missing. To get them back, use `/tree` to go to a point before the compaction. Commands you ran with `!`, branch summaries, and an earlier compaction summary are not replaced.
 
 Both side conversations use the session's model and its prompt cache, cannot run tools, and leave only their token usage in the session. They see the conversation as it was when you picked the section. What you add later stays as it is. If the section itself is gone by then, for example after `/tree` or a full compaction, nothing is replaced. A summary that is not applied yet is lost when the session ends or on `/reload`. If `/tree` is open while a section is replaced, it still shows the conversation as it was: choosing your old position goes back to before the compaction. The next request after a section compaction is cached only up to the section, so small sections are rarely worth it.
+
+### Let the agent pick the section
+
+```text
+/supercompact section --agent
+/supercompact section --agent the debugging part
+```
+
+The agent gets a list of your messages with their sizes, and your hint if you give one. If the choice is clear, it picks a finished part and tells you which. If not, it asks you first. The rest works as above: the summary is written and checked in the background once its turn ends, and then applied. `/supercompact abort` cancels it at any point.
+
+The agent cannot do this unless you run the command. `agent-driven-allow` and the other permissions below cover only full supercompaction. The agent picks among whole messages of yours, each with all its responses. To split a long run, pick the section yourself.
 
 ### Allow one agent-driven request
 
@@ -142,7 +154,7 @@ If effective configured or live-session permission already allows requests witho
 /supercompact abort
 ```
 
-`abort` cancels pending preparation, an armed one-shot grant, an open confirmation, or queued or active canonical-summary work before native compaction begins. It also cancels a section compaction that is not applied yet, without stopping the agent's turn for it. It preserves configured and persistent live-session permission and does not change either tool schema. Calling it with no abortable workflow or one-shot grant reports `No supercompaction is active.` as an error.
+`abort` cancels pending preparation, an armed one-shot grant, an open confirmation, or queued or active canonical-summary work before native compaction begins. It also cancels a section compaction that is not applied yet, without stopping the agent's turn for it. It preserves configured and persistent live-session permission and does not change any tool schema. Calling it with no abortable workflow or one-shot grant reports `No supercompaction is active.` as an error.
 
 Pi does not expose native compaction cancellation to extensions. Once native compaction begins, press Escape in the TUI or use the host's native cancellation mechanism when available.
 
@@ -209,6 +221,7 @@ A recognized property with an invalid type or value makes that configuration inv
 The extension registers these tools once when it loads and keeps their schemas active throughout the extension session:
 
 - `supercompact` — the public request interface
+- `supercompact_section` — the agent's pick after `/supercompact section --agent`
 - `record_supercompact_decision` — internal canonical-summary workflow control
 
 Tool visibility does not grant authority. The public tool checks effective configured or live-session permission, an unused `run` grant, or an armed one-shot grant; workflow and confirmation state; internal-tool availability; exact-next-action validity; UI capability when configured confirmation is enabled; and authorization again at the last applicable boundary. The internal tool accepts exactly one short call only during the dedicated continuation-decision phase, with no other tool calls, and all confirmed stop constraints intact. Incidental prose is tolerated. Calls outside that phase are ignored silently instead of generating corrective context. The following canonical-summary phase accepts only a non-empty ordinary Markdown handoff and no tool calls.
