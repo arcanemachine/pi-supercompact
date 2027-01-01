@@ -193,16 +193,10 @@ function createHarness(
       await decide(continuation);
       await write();
     },
-    callAgentTool: (params: Record<string, unknown>) =>
+    callAgentTool: () =>
       tools
-        .get("supercompact")
-        .execute(
-          "call",
-          { compactNext: "After the release.", ...params },
-          undefined,
-          undefined,
-          ctx,
-        ),
+        .get("supercompact_section")
+        .execute("call", {}, undefined, undefined, ctx),
     readWidget: (key = "pi-supercompact:check"): string | undefined =>
       widgets.get(key)?.render(200).join("\n").trim(),
     isHidden: (text: string) =>
@@ -498,19 +492,11 @@ describe("check of a full summary", () => {
       expect(harness.isHidden(WRITTEN)).toBe(true);
     });
 
-    it("keeps the flag and the context of a prepared run", async () => {
+    it("keeps the flag and the context", async () => {
       let answer = () => {};
       const waiting = new Promise<void>((done) => (answer = done));
       const harness = createHarness({ onRequest: () => waiting });
-      await harness.run("run --stop keep the port");
-      await harness.callAgentTool({
-        continuation: "stop",
-        nextAction: "Wait for the go.",
-      });
-      await harness.write();
-      expect(harness.requests[0].text).toContain(
-        "Authorized next action: Wait for the go.",
-      );
+      await harness.force("--stop keep the port");
 
       harness.emit("agent_start");
       harness.emit("agent_settled");
@@ -519,9 +505,6 @@ describe("check of a full summary", () => {
 
       expect(harness.sendMessage.mock.calls.at(-1)?.[0].content).toContain(
         "User set --stop",
-      );
-      expect(harness.readSentContext()).not.toContain(
-        "Prepare the active work for compaction",
       );
       await harness.decide("stop");
       expect(harness.sendMessage.mock.calls.at(-1)?.[0].content).toContain(
@@ -537,9 +520,9 @@ describe("check of a full summary", () => {
       harness.emit("agent_start");
       const sent = harness.sendMessage.mock.calls.length;
 
-      await expect(
-        harness.callAgentTool({ continuation: "stop", nextAction: "Wait." }),
-      ).rejects.toThrow("already in progress");
+      await expect(harness.callAgentTool()).rejects.toThrow(
+        "A supercompaction is active",
+      );
       harness.emit("turn_end");
 
       expect(harness.sendMessage).toHaveBeenCalledTimes(sent);

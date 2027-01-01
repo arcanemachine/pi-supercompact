@@ -139,7 +139,6 @@ function createHarness(
     appendEntry: () => {},
     getActiveTools: () =>
       options.activeTools ?? [
-        "supercompact",
         "supercompact_section",
         "record_supercompact_decision",
       ],
@@ -780,25 +779,17 @@ describe("section command", () => {
     });
   });
 
-  it("waits while a full supercompaction is prepared, and applies when that ends without a turn", async () => {
-    let started = false;
-    const harness = createHarness({
-      onRequest: async ({ run }) => {
-        if (!started) await run("run");
-        started = true;
-      },
-    });
+  it("gives way when the user forces a full compaction meanwhile", async () => {
+    const harness = createHarness({ onRequest: ({ run }) => run("force") });
     const context = harness.readContext();
 
     await harness.summarize();
 
+    expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
+      "The compaction that was under way was canceled.",
+      "info",
+    );
     expect(harness.readContext()).toBe(context);
-    expect(harness.readWidget()).toContain("Waiting for the agent's next step");
-
-    await harness.run("agent-driven-deny");
-    await new Promise((done) => setTimeout(done, 5));
-
-    expect(harness.readContext()).toContain("the secret is 80417");
     expect(harness.readWidget()).toBeUndefined();
   });
 
@@ -1054,6 +1045,251 @@ describe("section command", () => {
     );
   });
 
+  describe("everything before the current topic", () => {
+    const readLastMessage = (harness: ReturnType<typeof createHarness>) =>
+      harness.sendMessage.mock.calls.at(-1)!;
+
+    it("lets the agent prepare, then compacts up to where it cuts", async () => {
+      const harness = createHarness();
+
+      await harness.run("run keep the secret");
+
+      const [message, sendOptions] = readLastMessage(harness);
+      expect(sendOptions).toMatchObject({ triggerTurn: true });
+      expect(message.display).toBe(false);
+      for (const part of [
+        "The user ran `/supercompact run`. Prepare, then",
+        "Hint from the user: keep the secret\n",
+        "fix what this work made stale",
+      ]) {
+        expect(message.content).toContain(part);
+      }
+      // All of it is offered, as the agent has finished.
+      expect(message.content).toMatch(/\n3 {2}~\d+ {2}third request$/);
+      expect(message.content).not.toContain("--stop");
+      expect(harness.readWidget()).toContain("preparing supercompaction");
+      expect(harness.requests).toHaveLength(0);
+
+      await harness.pickAsAgent(1, 2);
+      await harness.settle();
+
+      const context = harness.readContext();
+      expect(context).toContain("the secret is 80417");
+      for (const gone of [
+        "first answer",
+        "second answer",
+        "third request\\n",
+      ]) {
+        expect(context).not.toContain(gone);
+      }
+      expect(context).toContain("third answer");
+      // The list goes in the same step, and what the user asked for stays.
+      expect(context).toContain("Hint from the user: keep the secret");
+      expect(context).toContain("(This list was used.)");
+      const [goOn, goOnOptions] = readLastMessage(harness);
+      expect(goOn.content).toContain("Go on with authorized, unfinished work.");
+      expect(goOn.content).toContain(PLAN);
+      expect(goOnOptions).toEqual({ triggerTurn: true });
+    });
+
+    it("changes what the agent sees only once, when the summary is applied", async () => {
+      let sentMeanwhile = "";
+      const harness: ReturnType<typeof createHarness> = createHarness({
+        onRequest: () => {
+          // The agent has stopped, and the user writes something.
+          harness.emit("agent_settled");
+          sentMeanwhile = harness.readSentContext();
+        },
+      });
+      await harness.run("run keep the secret");
+      const before = harness.readSentContext();
+      await harness.pickAsAgent(1, 2);
+      await harness.settle();
+
+      expect(sentMeanwhile.startsWith(before.slice(0, -1))).toBe(true);
+      const after = harness.readSentContext();
+      expect(after).toContain("Hint from the user: keep the secret");
+      expect(after).toContain("(This list was used.)");
+      expect(after).not.toContain("only you see this list");
+    });
+
+    it("says nothing about the permission while the agent prepares", async () => {
+      const harness = createHarness();
+      await harness.run("run");
+      await harness.run("agent-driven-allow");
+      harness.emit("input");
+      expect(harness.sendMessage).toHaveBeenCalledOnce();
+
+      await harness.run("agent-driven-deny");
+      await harness.run("agent-driven-allow-once");
+      expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
+        expect.stringContaining("was not armed"),
+        "warning",
+      );
+    });
+
+    it("leaves it to the user's review before it says what happens", async () => {
+      const settings = { reviewSections: true, automatic: { enabled: true } };
+      const harness = createHarness({
+        replies: NEVER_AGREED,
+        settings: { "pi-supercompact": settings },
+      });
+      harness.emit("session_start", { reason: "startup" });
+      await harness.run("run");
+      await harness.pickAsAgent(1, 2);
+      await harness.settle();
+
+      expect(harness.readContext()).not.toContain("the secret is 80417");
+      expect(harness.ctx.ui.notify).not.toHaveBeenCalledWith(
+        expect.stringContaining("Its latest version is used"),
+        "warning",
+      );
+
+      // A threshold does not use up its attempt meanwhile.
+      const sent = harness.sendMessage.mock.calls.length;
+      harness.ctx.getContextUsage = () => ({ tokens: 85, percent: 85 });
+      await harness.endTurn({ toolResults: [] });
+      expect(harness.sendMessage).toHaveBeenCalledTimes(sent);
+      expect(harness.ctx.ui.notify).not.toHaveBeenCalledWith(
+        "Another compaction is under way.",
+        "warning",
+      );
+    });
+
+    it("waits for the user afterwards with --stop", async () => {
+      const harness = createHarness();
+      await harness.run("run --stop");
+      expect(readLastMessage(harness)[0].content).toContain(
+        "then end your turn, and wait for them",
+      );
+      await harness.pickAsAgent(1, 2);
+      await harness.settle();
+
+      const [message, sendOptions] = readLastMessage(harness);
+      expect(message.content).toContain("The user set --stop: wait for them");
+      expect(message.content).not.toContain("Go on with");
+      expect(sendOptions).toEqual({ triggerTurn: false });
+    });
+
+    it("does not go on after the last step with --stop", async () => {
+      const agent = { idle: true };
+      const harness = createHarness({ idle: () => agent.idle, mode: "rpc" });
+      await harness.run("run --stop");
+      await harness.pickAsAgent(1, 2);
+      agent.idle = false;
+      await harness.endTurn();
+      const result = await harness.endTurn({ toolResults: [] });
+
+      expect(harness.readContext()).toContain("the secret is 80417");
+      expect(result.continue).toBeUndefined();
+    });
+
+    it("uses the latest version when writer and checker do not agree", async () => {
+      const harness = createHarness({ replies: NEVER_AGREED });
+      await harness.run("run");
+      await harness.pickAsAgent(1, 2);
+      await harness.settle();
+
+      expect(harness.readContext()).toContain("the secret is 80417");
+      expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
+        expect.stringContaining("run /supercompact section --undo"),
+        "warning",
+      );
+    });
+
+    it("can start while the agent works, without what is going on", async () => {
+      const agent = { idle: false };
+      const harness = createHarness({ idle: () => agent.idle });
+      await harness.run("run");
+
+      const [message, sendOptions] = readLastMessage(harness);
+      expect(sendOptions).toEqual({ deliverAs: "steer" });
+      expect(message.content).toMatch(/\n2 {2}~\d+ {2}second request$/);
+
+      await harness.pickAsAgent(1, 2);
+      await harness.endTurn();
+      await harness.endTurn();
+      expect(harness.readContext()).toContain("the secret is 80417");
+    });
+
+    it("works without a terminal interface", async () => {
+      const harness = createHarness({ mode: "print" });
+      await harness.run("run");
+      await harness.pickAsAgent(1, 2);
+      await harness.settle();
+      expect(readLastMessage(harness)[0].content).toContain(
+        "replace them after this step",
+      );
+      expect(harness.ctx.navigateTree).not.toHaveBeenCalled();
+
+      await harness.endTurn();
+      expect(harness.readContext()).toContain("the secret is 80417");
+    });
+
+    it.each([
+      ["run", "Supercompaction was canceled."],
+      ["section --agent", "Section compaction was canceled."],
+    ])("is canceled with escape after `%s`", async (command, notice) => {
+      const harness = createHarness();
+      await harness.run(command);
+      const message = { role: "assistant", stopReason: "aborted", content: [] };
+      harness.emit("message_end", { message });
+      await harness.settle();
+
+      expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(notice, "warning");
+      expect(harness.readWidget()).toBeUndefined();
+      expect(harness.readSentContext()).not.toContain("only you see this list");
+      await expect(
+        harness.callSectionTool([{ from: 1, to: 1 }]),
+      ).rejects.toThrow("needs the user's permission");
+    });
+
+    it("stops the preparation with abort", async () => {
+      const agent = { idle: true };
+      const harness = createHarness({ idle: () => agent.idle });
+      await harness.run("run");
+      agent.idle = false;
+      await harness.run("abort");
+
+      expect(harness.ctx.abort).toHaveBeenCalledOnce();
+      expect(harness.readWidget()).toBeUndefined();
+    });
+
+    it("does not start twice", async () => {
+      const harness = createHarness();
+      await harness.run("run");
+      await harness.run("run");
+
+      expect(harness.sendMessage).toHaveBeenCalledOnce();
+      expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
+        "Another compaction is under way.",
+        "error",
+      );
+    });
+
+    it("is not overtaken by an automatic compaction", async () => {
+      const harness = createHarness({
+        settings: { "pi-supercompact": { automatic: { enabled: true } } },
+        onRequest: async () => {
+          await harness.endTurn({ toolResults: [] });
+        },
+      });
+      harness.ctx.getContextUsage = () => ({ tokens: 95, percent: 95 });
+      await harness.run("run");
+      await harness.pickAsAgent(1, 2);
+      await harness.settle();
+      // Each of the two requests takes a while.
+      await new Promise((done) => setTimeout(done, 30));
+
+      expect(
+        harness.sendMessage.mock.calls.filter(([{ customType }]) =>
+          customType.endsWith("decision-request"),
+        ),
+      ).toHaveLength(0);
+      expect(harness.readContext()).toContain("the secret is 80417");
+    });
+  });
+
   describe("picked by the agent", () => {
     const PICKING =
       "The agent is picking a section (/supercompact abort to cancel)";
@@ -1066,7 +1302,7 @@ describe("section command", () => {
       await harness.run("section --agent the debugging part");
 
       const [message, sendOptions] = harness.sendMessage.mock.calls[0];
-      expect(sendOptions).toEqual({ triggerTurn: true });
+      expect(sendOptions).toMatchObject({ triggerTurn: true });
       expect(message.display).toBe(false);
       expect(message.content).toContain("only you see this list");
       expect(message.content).toContain(
@@ -1139,7 +1375,7 @@ describe("section command", () => {
       expect(context).toContain("the last ones");
     });
 
-    it("keeps the request in the agent's context only until its turn ends", async () => {
+    it("keeps the request in the agent's context until the summary is applied", async () => {
       const harness = createHarness();
       await harness.run("section --agent");
       expect(harness.readSentContext()).toContain(REQUEST);
@@ -1149,9 +1385,7 @@ describe("section command", () => {
       await harness.settle();
 
       expect(harness.readSentContext()).not.toContain(REQUEST);
-      expect(JSON.stringify(harness.requests[0].context)).not.toContain(
-        REQUEST,
-      );
+      expect(harness.readSentContext()).toContain("(This list was used.)");
     });
 
     it("refuses numbers that are not in the list, and lets the agent try again", async () => {
@@ -1218,7 +1452,7 @@ describe("section command", () => {
       }
     });
 
-    it("starts only when the agent and a full supercompaction are done", async () => {
+    it("starts only when the agent is done", async () => {
       const agent = { idle: true };
       const harness = createHarness({ idle: () => agent.idle });
       await harness.run("section --agent");
@@ -1230,11 +1464,6 @@ describe("section command", () => {
       expect(harness.requests).toHaveLength(0);
 
       agent.idle = true;
-      await harness.run("run");
-      await harness.settle();
-      expect(harness.requests).toHaveLength(0);
-
-      await harness.run("agent-driven-deny");
       await harness.settle();
       expect(harness.readContext()).toContain("the secret is 80417");
     });
@@ -1301,7 +1530,7 @@ describe("section command", () => {
     it.each([
       [
         "the tool is switched off",
-        { activeTools: ["supercompact"] },
+        { activeTools: ["read"] },
         "supercompact_section",
       ],
       ["the agent is busy", { idle: () => false }, "Wait for the agent"],
@@ -1953,11 +2182,6 @@ describe("section command", () => {
     it.each([
       ["the flag", { flags: ALLOW }, START],
       ["the settings", { settings: settings(false) }, START],
-      [
-        "settings that ask first",
-        { settings: settings(true) },
-        "You may request a full compaction",
-      ],
     ])(
       "tells it with the first message, by %s, and only once",
       (_name, options, text) => {
@@ -1973,6 +2197,9 @@ describe("section command", () => {
     it("says nothing when nothing is allowed", () => {
       expect(startRun(createHarness({ isNew: true }))).toBeUndefined();
       expect(startRun(createHarness())).toBeUndefined();
+      const asksFirst = createHarness({ settings: settings(true) });
+      asksFirst.emit("session_start", { reason: "startup" });
+      expect(startRun(asksFirst)).toBeUndefined();
     });
 
     it("tells it about each change", async () => {
@@ -2038,14 +2265,14 @@ describe("section command", () => {
     it("waits until a supercompaction is over", async () => {
       const harness = createHarness();
       await harness.run("agent-driven-allow");
-      await harness.run("run");
+      await harness.run("force");
       expect(startRun(harness)).toBeUndefined();
       await harness.run("abort");
       expect(startRun(harness)).toContain(NOW);
     });
 
     it("tells it about a denial even when a tool is missing", async () => {
-      const activeTools = ["supercompact", "supercompact_section"];
+      const activeTools = ["supercompact_section"];
       const harness = createHarness({ activeTools });
       await harness.run("agent-driven-allow");
       expect(startRun(harness)).toContain(NOW);

@@ -11,7 +11,6 @@ import {
 export interface Handoff {
   summary: string;
   continuation: "continue" | "stop";
-  nextAction?: string;
   /** What the user or the agent wanted the summary to stress. */
   extraContext?: string;
 }
@@ -22,9 +21,6 @@ export function buildHandoffCheckPrompt(handoff: Handoff): string {
     REPLY_RULE,
     "",
     `Recorded continuation: ${handoff.continuation}`,
-    ...(handoff.nextAction
-      ? [`Authorized next action: ${handoff.nextAction}`]
-      : []),
     ...(handoff.extraContext
       ? [`Asked to stress: ${handoff.extraContext}`]
       : []),

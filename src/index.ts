@@ -52,6 +52,7 @@ import {
   buildAppliedMessage,
   buildList,
   buildPickRequest,
+  buildRunRequest,
   buildUsedRequest,
   isUsedRequest,
   leaveOutLatestRows,
@@ -62,7 +63,6 @@ import {
 import {
   COMPACT_NEXT_DESCRIPTION,
   COMPACT_NEXT_IS_MISSING,
-  describeLastPlan,
   describePlan,
   findLastPlan,
 } from "./next-compaction.js";
@@ -81,6 +81,7 @@ import {
   type SettledSummary,
 } from "./section-summary.js";
 
+/** From versions before 0.20.0. */
 const PREPARATION_REQUEST_TYPE = "pi-supercompact:preparation-request";
 const DECISION_REQUEST_TYPE = "pi-supercompact:decision-request";
 const SUMMARY_REQUEST_TYPE = "pi-supercompact:summary-request";
@@ -95,20 +96,15 @@ const PERMISSION_TYPE = "pi-supercompact:permission";
 /** For an agent that has not been told yet. Without permission, it gets none. */
 const PERMISSION_AT_START: Partial<Record<ToldPermission, string>> = {
   allowed:
-    "You may compact this conversation yourself, without asking: finished parts with `supercompact_section`, several at once if you like, or all of it with `supercompact`.",
-  confirm:
-    "You may request a full compaction of this conversation with `supercompact`. The user confirms each request.",
+    "You may compact this conversation yourself, without asking: finished parts of it with `supercompact_section`, several at once if you like.",
 };
 const PERMISSION_CHANGED: Record<ToldPermission, string> = {
   allowed:
-    "The user now lets you compact this conversation yourself, without asking: finished parts with `supercompact_section`, several at once if you like, or all of it with `supercompact`.",
-  once: "The user now lets you compact this conversation yourself one time, without asking: finished parts with `supercompact_section`, several at once if you like, or all of it with `supercompact`.",
-  confirm:
-    "You may now request a full compaction of this conversation with `supercompact`. The user confirms each request.",
+    "The user now lets you compact this conversation yourself, without asking: finished parts of it with `supercompact_section`, several at once if you like.",
+  once: "The user now lets you compact this conversation yourself one time, without asking: finished parts of it with `supercompact_section`, several at once if you like.",
   denied: "You may no longer compact this conversation yourself.",
 };
 const DECISION_TOOL_NAME = "record_supercompact_decision";
-const AGENT_TOOL_NAME = "supercompact";
 const SECTION_TOOL_NAME = "supercompact_section";
 const SETTINGS_FILE_NAME = "settings.json";
 const STATUS_KEY = "pi-supercompact";
@@ -179,22 +175,6 @@ function continuationOverrideNotification(
 export interface ParsedSuperSummary {
   action: ContinuationAction;
   summary: string;
-  preparation?: ConfirmedPreparationContext;
-}
-
-export interface ConfirmedPreparationContext {
-  authorization?:
-    | "session-no-confirm"
-    | "flag-no-confirm"
-    | "configured-no-confirm"
-    | "prepared-no-confirm"
-    | "one-shot-no-confirm"
-    | "automatic-no-confirm";
-  expectedContinuation: ContinuationAction;
-  nextAction: string;
-  compactNext?: string;
-  runExtraContext?: string;
-  agentExtraContext?: string;
 }
 
 type RequestPhase =
@@ -210,36 +190,19 @@ type RequestPhase =
   | "restarting"
   | "compacting";
 
-type AgentPermission = "allowed" | "allowed-noconfirm" | "denied";
-type ConfiguredPermission = AgentPermission;
-type SessionPermissionOverride = "allowed-noconfirm" | "denied";
+type AgentPermission = "allowed-noconfirm" | "denied";
 /** What the agent is told that it may do. */
-type ToldPermission = "allowed" | "once" | "confirm" | "denied";
+type ToldPermission = "allowed" | "once" | "denied";
 
 /** What the user chose with a command. It counts before flags and settings. */
 interface SessionChoices {
-  permission?: SessionPermissionOverride;
+  permission?: AgentPermission;
   automatic?: boolean;
   showStatus?: boolean;
 }
 
 /** Here, the choices survive `/reload`, but do not come back with an old session. */
 const memory = globalThis as { [SESSION_CHOICES]?: SessionChoices };
-
-type PreparationOrigin = "explicit" | "automatic";
-
-type NoConfirmAuthorization = NonNullable<
-  ConfirmedPreparationContext["authorization"]
->;
-
-interface PreparationGrant {
-  id: string;
-  extraContext: string;
-  origin: PreparationOrigin;
-  consumed: boolean;
-  revoked: boolean;
-  continuationOverride?: ContinuationAction;
-}
 
 interface OneShotNoConfirmGrant {
   id: string;
@@ -253,7 +216,6 @@ interface SupercompactRequest {
   currentBatchValid: boolean;
   extraContext: string;
   automaticForce: boolean;
-  preparation?: ConfirmedPreparationContext;
   continuationOverride?: ContinuationAction;
   action?: ContinuationAction;
   /** As the agent wrote it in the session. */
@@ -267,10 +229,6 @@ interface SupercompactRequest {
 
 interface SummaryRequestDetails {
   requestId?: unknown;
-}
-
-interface PreparationRequestDetails {
-  preparationId?: unknown;
 }
 
 interface RestoredContextDetails {
@@ -294,7 +252,7 @@ interface AutomaticPolicy {
 }
 
 interface ConfiguredPolicy {
-  permission: ConfiguredPermission;
+  permission: AgentPermission;
   automatic: AutomaticPolicy;
   /** Ask before a section is replaced. */
   reviewSections: boolean;
@@ -317,30 +275,6 @@ type ConfigReadResult =
   | { kind: "absent" }
   | { kind: "valid"; config: RawConfiguredPolicy }
   | { kind: "invalid"; error: string };
-
-const AgentToolParameters = Type.Object(
-  {
-    continuation: Type.Unsafe<ContinuationAction>({
-      type: "string",
-      enum: ["continue", "stop"],
-      description: "Continue unfinished authorized work, or stop and wait",
-    }),
-    nextAction: Type.String({
-      minLength: 1,
-      description: "Exact next action after compaction, or waiting state",
-    }),
-    compactNext: Type.String({
-      minLength: 1,
-      description: COMPACT_NEXT_DESCRIPTION,
-    }),
-    extraContext: Type.Optional(
-      Type.String({
-        description: "Optional summary focus",
-      }),
-    ),
-  },
-  { additionalProperties: false },
-);
 
 const SectionToolParameters = Type.Object(
   {
@@ -553,7 +487,7 @@ function policyFromConfig(
     permission:
       config.allowed === true
         ? config.agentRequestsRequireConfirmation
-          ? "allowed"
+          ? "denied"
           : "allowed-noconfirm"
         : "denied",
     automatic,
@@ -581,37 +515,6 @@ export function resolveConfiguredPolicy(
     project.kind === "valid" ? project.config : {},
   );
   return policyFromConfig(merged) ?? strictConfiguredPolicy();
-}
-
-function noConfirmAuthorizationLabel(
-  authorization: NoConfirmAuthorization,
-): string {
-  if (authorization === "session-no-confirm") {
-    return "live-session no-confirm permission";
-  }
-  if (authorization === "flag-no-confirm") {
-    return "no-confirm permission by flag";
-  }
-  if (authorization === "configured-no-confirm") {
-    return "configured no-confirm permission";
-  }
-  if (authorization === "one-shot-no-confirm") {
-    return "one-shot no-confirm permission";
-  }
-  if (authorization === "automatic-no-confirm") {
-    return "automatic supercompact authorization";
-  }
-  return "prepared /supercompact run";
-}
-
-function noConfirmAuthorizationSubject(
-  authorization: NoConfirmAuthorization,
-): string {
-  if (authorization === "session-no-confirm") {
-    return "Explicit live-session no-confirm permission";
-  }
-  const label = noConfirmAuthorizationLabel(authorization);
-  return `${label.charAt(0).toUpperCase()}${label.slice(1)}`;
 }
 
 function notify(
@@ -690,7 +593,16 @@ function staticComponent(lines: string[]) {
 /** The user asked the agent to pick a section, and it has not done so yet. */
 interface SectionRequest {
   state: "picking";
-  ctx: ExtensionCommandContext;
+  ctx: ExtensionContext;
+  commandCtx?: ExtensionCommandContext;
+  /** Set for everything before the current topic, not only finished parts. */
+  run?: RunOptions;
+}
+
+interface RunOptions {
+  /** The user wants the agent to stop afterwards. */
+  waits: boolean;
+  isAutomatic: boolean;
 }
 
 /** One of the sections that are compacted together. */
@@ -716,6 +628,7 @@ interface SectionJob {
   parts: SectionPart[];
   /** Set if the agent picked: the tool call that gave it the list, if one did. */
   agentPick?: { listCallId?: string };
+  run?: RunOptions;
   /** The agent is told to go on if it has stopped by then. */
   agentGoesOn: boolean;
   /** The agent's own plan, which it gets back. */
@@ -729,117 +642,33 @@ interface SectionList {
   callId?: string;
 }
 
-export function buildPreparationPrompt(
-  extraContext: string,
-  automatic = false,
-  continuationOverride?: ContinuationAction,
-  lastPlan?: string,
-): string {
-  const emphasis = extraContext.trim()
-    ? [
-        "Preparation context (prioritize within current authorization/scope):",
-        "<preparation-context>",
-        extraContext.trim(),
-        "</preparation-context>",
-      ].join("\n")
-    : "";
-
-  return [
-    automatic
-      ? "The context is nearly full, so supercompaction started by itself (not user-requested). Prepare the active work for it; don't compact or write a handoff yet."
-      : "Prepare the active work for compaction; don't compact or write a handoff yet.",
-    "Check against the conversation, the files and the actual state, not memory. Don't broaden the scope.",
-    ...(emphasis ? ["", emphasis] : []),
-    ...(continuationOverride
-      ? [
-          "",
-          `User set --${continuationOverride}; continuation is fixed—call ${AGENT_TOOL_NAME} with continuation="${continuationOverride}".`,
-        ]
-      : []),
-    "",
-    "- Reread the plans, instructions and docs that apply, and fix what this work made stale.",
-    "- Finish only authorized, safe work that needs no user input, then verify and save it.",
-    `- Find the constraints, unfinished work, blockers and open decisions. If this preparation itself needs the user, ask and wait without calling ${AGENT_TOOL_NAME}.`,
-    "- Choose continue, with one exact next action that is authorized and needs no user input; or stop, if the work is done, blocked, uncertain or waits for the user.",
-    ...(automatic
-      ? [
-          "- This may have interrupted you: choose continue if authorized work is clearly unfinished. Never invent work.",
-        ]
-      : []),
-    ...describeLastPlan(lastPlan),
-    "",
-    `Then call ${AGENT_TOOL_NAME} with continuation, nextAction, compactNext, and optional extraContext. No confirmation is needed.`,
-  ].join("\n");
-}
-
 export function buildDecisionPrompt(
-  preparation?: ConfirmedPreparationContext,
   automaticForce = false,
   continuationOverride?: ContinuationAction,
 ): string {
-  const preparationGuidance = preparation
-    ? [
-        preparation.authorization
-          ? `${noConfirmAuthorizationSubject(preparation.authorization)} authorized:`
-          : "User confirmed:",
-        `<authorized-preparation>`,
-        `Expected continuation: ${preparation.expectedContinuation}`,
-        `Exact next action: ${preparation.nextAction}`,
-        `</authorized-preparation>`,
-        preparation.expectedContinuation === "stop"
-          ? "The stop is fixed: record stop."
-          : "Still record stop if the work is done, blocked, uncertain or needs the user.",
-      ].join("\n")
-    : continuationOverride
-      ? undefined
-      : "Choose continue only for clearly unfinished, authorized work that needs no user input; else stop.";
-
   return [
     automaticForce
       ? "Automatic supercompact: record continuation decision before the handoff."
       : "Record the continuation decision before the handoff.",
-    ...(preparationGuidance ? [preparationGuidance] : []),
-    ...(continuationOverride
-      ? [
-          `User set --${continuationOverride}; continuation is fixed—call ${DECISION_TOOL_NAME} with continuation="${continuationOverride}".`,
-        ]
-      : []),
+    continuationOverride
+      ? `User set --${continuationOverride}; continuation is fixed—call ${DECISION_TOOL_NAME} with continuation="${continuationOverride}".`
+      : "Choose continue only for clearly unfinished, authorized work that needs no user input; else stop.",
     `Decision-only turn: no prose, no other tools. Call ${DECISION_TOOL_NAME} once with continuation=${continuationOverride ?? "continue|stop"}.`,
   ].join("\n\n");
 }
 
 export function buildSummaryPrompt(
   extraContext: string,
-  preparation?: ConfirmedPreparationContext,
   continuation?: ContinuationAction,
 ): string {
-  const emphasis = preparation
+  const emphasis = extraContext.trim()
     ? [
-        preparation.authorization
-          ? `${noConfirmAuthorizationSubject(preparation.authorization)} authorized:`
-          : "User confirmed:",
-        "<authorized-preparation>",
-        `Expected continuation: ${preparation.expectedContinuation}`,
-        `Exact next action: ${preparation.nextAction}`,
-        ...(preparation.runExtraContext
-          ? [`Run context: ${preparation.runExtraContext}`]
-          : []),
-        ...(preparation.agentExtraContext
-          ? [`Agent summary emphasis: ${preparation.agentExtraContext}`]
-          : []),
-        "</authorized-preparation>",
-        ...(continuation === "stop"
-          ? []
-          : ["Keep this next action in the handoff."]),
+        "From the user, to prioritize within the scope:",
+        "<extra-context>",
+        extraContext.trim(),
+        "</extra-context>",
       ].join("\n")
-    : extraContext.trim()
-      ? [
-          "From the user, to prioritize within the scope:",
-          "<extra-context>",
-          extraContext.trim(),
-          "</extra-context>",
-        ].join("\n")
-      : "";
+    : "";
 
   return [
     "Write the Markdown handoff that replaces this conversation, from the full context including earlier summaries. The agent that continues sees only the handoff and the latest messages.",
@@ -894,31 +723,6 @@ export function buildContinuationMessage(
     parsed.action === "continue"
       ? "Continue the authorized unfinished work now, within the recorded constraints. Don't only acknowledge this, and don't repeat finished work."
       : "Do not auto-continue. Keep this summary as context and wait for the user.";
-  const preparation = parsed.preparation
-    ? [
-        parsed.preparation.authorization
-          ? "## Authorized preparation outcome"
-          : "## Confirmed preparation outcome",
-        "",
-        `- Proposed next action: ${parsed.preparation.nextAction}`,
-        ...(parsed.preparation.runExtraContext
-          ? [`- Preparation context: ${parsed.preparation.runExtraContext}`]
-          : []),
-        ...(parsed.preparation.agentExtraContext
-          ? [
-              `- Additional summary context: ${parsed.preparation.agentExtraContext}`,
-            ]
-          : []),
-        ...(parsed.preparation.expectedContinuation === "continue" &&
-        parsed.action === "stop"
-          ? [
-              "- Safety outcome: downgraded to stop; wait for user direction instead of running the proposed next action.",
-            ]
-          : []),
-        "",
-      ]
-    : [];
-
   return [
     "# Supercompaction context",
     "",
@@ -926,7 +730,6 @@ export function buildContinuationMessage(
     "",
     directive,
     "",
-    ...preparation,
     ...(options.compactNext
       ? ["## Next compaction", "", describePlan(options.compactNext), ""]
       : []),
@@ -1014,12 +817,6 @@ function requestIdFromDetails(details: unknown): string | undefined {
   return typeof requestId === "string" ? requestId : undefined;
 }
 
-function preparationIdFromDetails(details: unknown): string | undefined {
-  if (!isRecord(details)) return undefined;
-  const preparationId = (details as PreparationRequestDetails).preparationId;
-  return typeof preparationId === "string" ? preparationId : undefined;
-}
-
 function writtenSummariesFromDetails(details: unknown): string[] {
   const written = isRecord(details) ? details.writtenSummaries : undefined;
   return Array.isArray(written)
@@ -1046,36 +843,6 @@ function summaryFromDetails(details: unknown): string | undefined {
 
 function createId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
-function normalizeConfirmationValue(value: string): string {
-  return value.trim().split(/\s+/).filter(Boolean).join(" ");
-}
-
-export function previewConfirmationValue(value: string): string {
-  const words = normalizeConfirmationValue(value).split(" ").filter(Boolean);
-  const preview = words.slice(0, 10).join(" ");
-  return words.length > 10 ? `${preview}…` : preview;
-}
-
-export function buildConfirmationText(
-  preparation: ConfirmedPreparationContext,
-): string {
-  return [
-    `Post-compaction behavior: ${preparation.expectedContinuation === "continue" ? "continue authorized work" : "stop and wait"}`,
-    `Next action: ${previewConfirmationValue(preparation.nextAction)}`,
-    ...(preparation.runExtraContext
-      ? [
-          `Preparation context: ${normalizeConfirmationValue(preparation.runExtraContext)}`,
-        ]
-      : []),
-    ...(preparation.agentExtraContext
-      ? [
-          `Additional summary context: ${previewConfirmationValue(preparation.agentExtraContext)}`,
-        ]
-      : []),
-    "Confirming will begin the canonical super-summary and native compaction immediately.",
-  ].join("\n\n");
 }
 
 export default function supercompactExtension(pi: ExtensionAPI): void {
@@ -1152,7 +919,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   let request: SupercompactRequest | undefined;
   /** Shown by Pi's expandable compaction row, so the reply need not repeat it. */
   let latestCompactionSummaries: string[] = [];
-  let configuredPermission: ConfiguredPermission = "denied";
+  let configuredPermission: AgentPermission = "denied";
   let configuredAutomatic: AutomaticPolicy = {
     enabled: false,
     prepareAtPercent: DEFAULT_PREPARE_AT_PERCENT,
@@ -1161,11 +928,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   let choices: SessionChoices = (memory[SESSION_CHOICES] ??= {});
   let softThresholdAttempted = false;
   let forceThresholdAttempted = false;
-  let preparationGrant: PreparationGrant | undefined;
   let oneShotNoConfirmGrant: OneShotNoConfirmGrant | undefined;
-  let confirmationId: string | undefined;
-  let confirmationAbortController: AbortController | undefined;
-  let confirmationRevoked = false;
   let sectionJob: SectionRequest | SectionJob | undefined;
   /** The latest one, until sections are picked from it or the history changes. */
   let sectionList: SectionList | undefined;
@@ -1179,7 +942,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   let runPromptOptions:
     | BeforeAgentStartEvent["systemPromptOptions"]
     | undefined;
-  const abortedConfirmationIds = new Set<string>();
   const activeDecisionToolCallIds = new Set<string>();
 
   const refreshLatestCompactionSummary = (ctx: ExtensionContext): void => {
@@ -1227,23 +989,18 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
    */
   const createPermissionMessage = (ctx: ExtensionContext) => {
     // Its own prompts say what to do. The agent is told afterwards.
-    if (supercompactionIsActive()) return undefined;
+    if (supercompactionIsActive() || sectionJob?.state === "picking") {
+      return undefined;
+    }
 
     const configured = effectivePermission();
     const permission: ToldPermission = oneShotNoConfirmGrant
       ? "once"
       : configured === "allowed-noconfirm"
         ? "allowed"
-        : configured === "allowed" && ctx.hasUI
-          ? "confirm"
-          : "denied";
-    const namedTools = {
-      allowed: [AGENT_TOOL_NAME, SECTION_TOOL_NAME],
-      once: [AGENT_TOOL_NAME, SECTION_TOOL_NAME],
-      confirm: [AGENT_TOOL_NAME],
-      denied: [],
-    }[permission];
-    if (unavailableToolsMessage(namedTools)) return undefined;
+        : "denied";
+    if (permission !== "denied" && unavailableToolsMessage([SECTION_TOOL_NAME]))
+      return undefined;
 
     const readLastTold = (entries: SessionEntry[]) =>
       entries
@@ -1309,20 +1066,16 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
   /** Runs after every change of a supercompaction's state. */
   const updateStatus = (ctx: ExtensionContext): void => {
-    // It may have ended without another turn.
-    continueWaitingSection();
     if (!ctx.hasUI) return;
     const status =
-      confirmationId && !confirmationRevoked
-        ? "Supercompact: Awaiting confirmation 🗜️ "
-        : preparationGrant && !preparationGrant.consumed
-          ? "Supercompact: Preparing... 🗜️ "
-          : oneShotNoConfirmGrant
-            ? "Supercompact: agent-driven-allow-once 🗜️ "
-            : effectivePermission() === "allowed-noconfirm" &&
-                (choices.permission || isAllowedByFlag())
-              ? "Supercompact: agent-driven-allow 🗜️ "
-              : undefined;
+      sectionJob?.state === "picking" && sectionJob.run
+        ? "Supercompact: Preparing... 🗜️ "
+        : oneShotNoConfirmGrant
+          ? "Supercompact: agent-driven-allow-once 🗜️ "
+          : effectivePermission() === "allowed-noconfirm" &&
+              (choices.permission || isAllowedByFlag())
+            ? "Supercompact: agent-driven-allow 🗜️ "
+            : undefined;
     ctx.ui.setStatus(STATUS_KEY, statusIsShown() ? status : undefined);
   };
 
@@ -1338,9 +1091,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const descriptions = missing.map((toolName) =>
       toolName === DECISION_TOOL_NAME
         ? `the internal decision tool ${DECISION_TOOL_NAME}`
-        : toolName === SECTION_TOOL_NAME
-          ? `the section tool ${SECTION_TOOL_NAME}`
-          : `the public request tool ${AGENT_TOOL_NAME}`,
+        : `the section tool ${SECTION_TOOL_NAME}`,
     );
     return `Supercompaction cannot start because ${descriptions.join(" and ")} ${missing.length === 1 ? "is" : "are"} unavailable in the current Pi tool selection. Re-enable ${missing.length === 1 ? "it" : "them"} or reload with the extension tools available.`;
   };
@@ -1454,10 +1205,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     if (ctx) setWorkingMessage(ctx);
   };
 
-  const clearConsumedPreparation = (): void => {
-    if (preparationGrant?.consumed) preparationGrant = undefined;
-  };
-
   const stopCheck = (ctx: ExtensionContext, reason?: Error): void => {
     if (request?.phase !== "checking") return;
     request.check?.abort(reason);
@@ -1478,7 +1225,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   /** End a supercompaction outside its own turns. */
   const dropSettledRequest = (ctx: ExtensionContext, message: string): void => {
     dropRequest(ctx);
-    clearConsumedPreparation();
     updateStatus(ctx);
     notify(ctx, message, "warning");
   };
@@ -1490,10 +1236,9 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     ) {
       return false;
     }
-    if (!request && !preparationGrant) return false;
+    if (!request) return false;
 
     dropRequest(ctx);
-    preparationGrant = undefined;
     clearDecisionState(ctx);
     updateStatus(ctx);
     return true;
@@ -1502,11 +1247,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   const fail = (ctx: ExtensionContext, message: string): void => {
     clearDecisionState(ctx);
     dropRequest(ctx);
-    confirmationAbortController?.abort();
-    confirmationId = undefined;
-    confirmationAbortController = undefined;
-    confirmationRevoked = false;
-    clearConsumedPreparation();
     updateStatus(ctx);
     notify(
       ctx,
@@ -1539,15 +1279,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       ) {
         throw explicitContinuationError(request.continuationOverride);
       }
-      if (
-        request.preparation?.expectedContinuation === "stop" &&
-        params.continuation === "continue"
-      ) {
-        throw new Error(
-          "The authorized stop is a hard constraint. Correct the decision to stop; continuation is not authorized.",
-        );
-      }
-
       request.action = params.continuation;
       request.phase = "decision-ready";
       request.attempts = 0;
@@ -1594,7 +1325,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
   const beginSupercompact = (
     extraContext: string,
-    preparation: ConfirmedPreparationContext | undefined,
     ctx: ExtensionContext,
     automaticForce = false,
     continuationOverride?: ContinuationAction,
@@ -1608,35 +1338,26 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       };
     }
 
-    const unavailable = unavailableToolsMessage(
-      preparation ? [] : [DECISION_TOOL_NAME],
-    );
+    const unavailable = unavailableToolsMessage([DECISION_TOOL_NAME]);
     if (unavailable) {
       return { started: false, reason: unavailable };
     }
 
     const idle = ctx.isIdle();
     const id = createId();
-    const prepared = preparation !== undefined;
-    // Kept for a restart, which decides again.
-    const keptOverride =
-      continuationOverride ??
-      (prepared ? preparationGrant?.continuationOverride : undefined);
     request = {
       id,
-      phase: prepared ? "queued-summary" : "queued-decision",
+      phase: "queued-decision",
       compactionCompleted: false,
       attempts: 0,
       currentBatchValid: false,
       extraContext: extraContext.trim(),
       automaticForce,
-      preparation,
       earlierSummaries,
-      ...(keptOverride ? { continuationOverride: keptOverride } : {}),
-      ...(prepared ? { action: preparation.expectedContinuation } : {}),
+      // Kept for a restart, which decides again.
+      ...(continuationOverride ? { continuationOverride } : {}),
     };
 
-    if (preparationGrant && preparation) preparationGrant.consumed = true;
     updateStatus(ctx);
 
     const continuationNotice = continuationOverride
@@ -1666,27 +1387,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
     try {
       pi.sendMessage(
-        prepared
-          ? {
-              customType: SUMMARY_REQUEST_TYPE,
-              content: buildSummaryPrompt(
-                extraContext,
-                preparation,
-                preparation.expectedContinuation,
-              ),
-              display: false,
-              details: { version: 4, requestId: id },
-            }
-          : {
-              customType: DECISION_REQUEST_TYPE,
-              content: buildDecisionPrompt(
-                preparation,
-                automaticForce,
-                continuationOverride,
-              ),
-              display: false,
-              details: { version: 4, requestId: id },
-            },
+        {
+          customType: DECISION_REQUEST_TYPE,
+          content: buildDecisionPrompt(automaticForce, continuationOverride),
+          display: false,
+          details: { version: 4, requestId: id },
+        },
         idle
           ? { triggerTurn: true, deliverAs: "steer" }
           : { deliverAs: "steer" },
@@ -1695,7 +1401,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     } catch (error) {
       clearDecisionState(ctx);
       request = undefined;
-      clearConsumedPreparation();
       updateStatus(ctx);
       return {
         started: false,
@@ -1718,11 +1423,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       pi.sendMessage(
         {
           customType: SUMMARY_REQUEST_TYPE,
-          content: buildSummaryPrompt(
-            request.extraContext,
-            request.preparation,
-            request.action,
-          ),
+          content: buildSummaryPrompt(request.extraContext, request.action),
           display: false,
           details: { version: 4, requestId: id },
         },
@@ -1788,16 +1489,14 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const parsed: ParsedSuperSummary = {
       action: request.action,
       summary: request.checkedSummary ?? request.summary,
-      preparation: request.preparation,
     };
     const written = describeWrittenSummaries(request);
     const content = buildContinuationMessage(parsed, {
       summaryInCompaction: compactionSummary === parsed.summary,
       hasTranscript: ctx.sessionManager.getSessionFile() !== undefined,
-      compactNext: request.preparation?.compactNext ?? readLastPlan(ctx),
+      compactNext: readLastPlan(ctx),
     });
     request = undefined;
-    clearConsumedPreparation();
     updateStatus(ctx);
 
     const message = {
@@ -1808,7 +1507,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         version: 3,
         continuation: parsed.action,
         summary: parsed.summary,
-        preparation: parsed.preparation,
         ...written,
       },
     };
@@ -1835,67 +1533,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
   };
 
-  const cancelPendingConfirmation = (): boolean => {
-    if (!confirmationId) return false;
-    confirmationRevoked = true;
-    confirmationAbortController?.abort();
-    return true;
-  };
-
-  const resolveAuthorization = (): {
-    permission: AgentPermission;
-    grantId?: string;
-    oneShotGrantId?: string;
-    noConfirmAuthorization?: NoConfirmAuthorization;
-  } => {
-    if (oneShotNoConfirmGrant) {
-      return {
-        permission: "allowed-noconfirm",
-        oneShotGrantId: oneShotNoConfirmGrant.id,
-        noConfirmAuthorization: "one-shot-no-confirm",
-      };
-    }
-
-    const grant =
-      preparationGrant &&
-      !preparationGrant.consumed &&
-      !preparationGrant.revoked
-        ? preparationGrant
-        : undefined;
-
-    if (grant) {
-      return {
-        permission: "allowed-noconfirm",
-        grantId: grant.id,
-        noConfirmAuthorization:
-          grant.origin === "automatic"
-            ? "automatic-no-confirm"
-            : "prepared-no-confirm",
-      };
-    }
-    if (choices.permission === "allowed-noconfirm") {
-      return {
-        permission: "allowed-noconfirm",
-        noConfirmAuthorization: "session-no-confirm",
-      };
-    }
-    const permission = effectivePermission();
-    if (permission === "allowed-noconfirm") {
-      return {
-        permission,
-        noConfirmAuthorization: isAllowedByFlag()
-          ? "flag-no-confirm"
-          : "configured-no-confirm",
-      };
-    }
-    return { permission };
-  };
-
   const readLastPlan = (ctx: ExtensionContext): string | undefined =>
-    findLastPlan(ctx.sessionManager.getBranch(), [
-      AGENT_TOOL_NAME,
-      SECTION_TOOL_NAME,
-    ]);
+    findLastPlan(ctx.sessionManager.getBranch(), [SECTION_TOOL_NAME]);
 
   /** Why the agent cannot compact sections now, if so. */
   const findAgentObstacle = (ctx: ExtensionContext): string | undefined => {
@@ -1917,7 +1556,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     name: SECTION_TOOL_NAME,
     label: "Supercompact Section",
     description:
-      "Compact finished parts of this conversation, and keep the rest word for word. Call it without arguments for the list to pick from. Needs the user's permission, or /supercompact section --agent.",
+      "Compact finished parts of this conversation, and keep the rest word for word. Call it without arguments for the list to pick from. Needs the user's permission, or a /supercompact command that asks for it.",
     parameters: SectionToolParameters,
     executionMode: "sequential",
     async execute(
@@ -1955,12 +1594,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
       const { source, callId } = sectionList;
       const picks = readPicks(source, sections);
-      const commandCtx =
-        sectionJob?.state === "picking" ? sectionJob.ctx : undefined;
+      const asked = sectionJob?.state === "picking" ? sectionJob : undefined;
       sectionJob = {
         state: "queued",
-        ctx: commandCtx ?? ctx,
-        commandCtx,
+        ctx: asked?.ctx ?? ctx,
+        commandCtx: asked?.commandCtx,
+        run: asked?.run,
         source,
         parts: picks.map(({ instructions, ...pick }) =>
           createPart(source, pick, instructions),
@@ -1971,292 +1610,13 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         controller: new AbortController(),
       };
       sectionList = undefined;
-      if (!commandCtx && oneShotNoConfirmGrant) {
-        oneShotNoConfirmGrant = undefined;
-        updateStatus(ctx);
-      }
+      if (!asked) oneShotNoConfirmGrant = undefined;
+      updateStatus(ctx);
       showSectionProgress(sectionJob, "Waiting for the agent's next step");
       const names = sectionJob.parts.map((part) => describePart(source, part));
       return reply(
         `Compacting ${names.join("; ")}. It runs in the background and is applied by itself. Go on with your work meanwhile; do not wait for it.`,
       );
-    },
-  });
-
-  pi.registerTool({
-    name: AGENT_TOOL_NAME,
-    label: "Supercompact",
-    description:
-      "Request supercompaction after preparation (refresh durable context, wrap up authorized work, surface blockers, pick continue/stop and one next action). Availability is not authorization.",
-    parameters: AgentToolParameters,
-    executionMode: "sequential",
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      if (request) {
-        throw new Error(
-          "Supercompaction is already in progress. Do not submit another request; wait for the existing workflow to settle.",
-        );
-      }
-      if (confirmationId) {
-        throw new Error(
-          "A supercompact confirmation is already awaiting the user's response. Do not open or retry another request; wait for the result.",
-        );
-      }
-
-      const authorization = resolveAuthorization();
-      if (authorization.permission === "denied") {
-        throw new Error(
-          choices.permission === "denied"
-            ? "The user explicitly denied agent-driven supercompaction requests for this live session. Only the user can reauthorize with /supercompact run, /supercompact agent-driven-allow, or /supercompact agent-driven-allow-once. Do not retry automatically; wait for the user."
-            : "Agent-driven supercompaction is not authorized. The user must run /supercompact run for a prepared one-off request, /supercompact agent-driven-allow for live-session permission, or /supercompact agent-driven-allow-once for one request. Do not retry automatically; wait for the user.",
-        );
-      }
-      const bypassConfirmation =
-        authorization.permission === "allowed-noconfirm";
-      if (!ctx.hasUI && !bypassConfirmation) {
-        throw new Error(
-          "Agent-driven supercompaction requires TUI or RPC confirmation because agentRequestsRequireConfirmation is enabled. The user must invoke /supercompact force explicitly, configure agentRequestsRequireConfirmation as false, or use /supercompact agent-driven-allow or /supercompact agent-driven-allow-once. Do not retry automatically.",
-        );
-      }
-
-      const nextAction = params.nextAction.trim();
-      if (!nextAction) {
-        throw new Error(
-          "Supply one concrete next action, or explicitly state that the agent will wait for the user.",
-        );
-      }
-      const compactNext = params.compactNext?.trim();
-      if (!compactNext) throw new Error(COMPACT_NEXT_IS_MISSING);
-      const grantId = authorization.grantId;
-      const oneShotGrantId = authorization.oneShotGrantId;
-      const grantContinuationOverride =
-        grantId && preparationGrant?.id === grantId
-          ? preparationGrant.continuationOverride
-          : undefined;
-      if (
-        grantContinuationOverride &&
-        params.continuation !== grantContinuationOverride
-      ) {
-        throw explicitContinuationError(grantContinuationOverride);
-      }
-      const preparation: ConfirmedPreparationContext = {
-        ...(authorization.noConfirmAuthorization
-          ? { authorization: authorization.noConfirmAuthorization }
-          : {}),
-        expectedContinuation: params.continuation,
-        nextAction,
-        compactNext,
-        ...(grantId && preparationGrant?.extraContext
-          ? { runExtraContext: preparationGrant.extraContext }
-          : {}),
-        ...(params.extraContext?.trim()
-          ? { agentExtraContext: params.extraContext.trim() }
-          : {}),
-      };
-
-      if (bypassConfirmation) {
-        const currentAuthorization = resolveAuthorization();
-        if (
-          currentAuthorization.permission !== "allowed-noconfirm" ||
-          currentAuthorization.grantId !== grantId ||
-          currentAuthorization.oneShotGrantId !== oneShotGrantId ||
-          currentAuthorization.noConfirmAuthorization !==
-            authorization.noConfirmAuthorization
-        ) {
-          throw new Error(
-            "Supercompaction authorization expired before execution began. Do not retry automatically; wait for the user to reauthorize with /supercompact run, /supercompact agent-driven-allow, or /supercompact agent-driven-allow-once.",
-          );
-        }
-
-        const result = beginSupercompact("", preparation, ctx);
-        if (!result.started) {
-          if (grantId && preparationGrant?.id === grantId) {
-            preparationGrant = undefined;
-          }
-          updateStatus(ctx);
-          throw new Error(result.reason);
-        }
-
-        if (grantId && preparationGrant?.id === grantId) {
-          preparationGrant.continuationOverride = undefined;
-        }
-        if (oneShotGrantId && oneShotNoConfirmGrant?.id === oneShotGrantId) {
-          oneShotNoConfirmGrant = undefined;
-          updateStatus(ctx);
-        }
-
-        const authorizationSubject = noConfirmAuthorizationSubject(
-          authorization.noConfirmAuthorization!,
-        );
-        notify(
-          ctx,
-          `Supercompaction is proceeding: ${noConfirmAuthorizationLabel(authorization.noConfirmAuthorization!)}.`,
-        );
-        return {
-          content: [
-            {
-              type: "text",
-              text: `${authorizationSubject} authorized this request. Canonical summary and native compaction were queued without a confirmation dialog.`,
-            },
-          ],
-          details: {
-            status: "queued",
-            authorization: authorization.noConfirmAuthorization,
-            continuation: preparation.expectedContinuation,
-            nextAction: preparation.nextAction,
-          },
-        };
-      }
-
-      const currentConfirmationId = createId();
-      const currentConfirmationAbortController = new AbortController();
-      confirmationId = currentConfirmationId;
-      confirmationAbortController = currentConfirmationAbortController;
-      confirmationRevoked = false;
-      updateStatus(ctx);
-
-      const dialogSignal = signal
-        ? AbortSignal.any([signal, currentConfirmationAbortController.signal])
-        : currentConfirmationAbortController.signal;
-      let confirmed: boolean;
-      try {
-        confirmed = await ctx.ui.confirm(
-          "Confirm agent-driven supercompaction",
-          buildConfirmationText(preparation),
-          { signal: dialogSignal },
-        );
-      } catch {
-        const aborted = abortedConfirmationIds.delete(currentConfirmationId);
-        const revoked =
-          !aborted &&
-          (confirmationId !== currentConfirmationId || confirmationRevoked);
-        if (confirmationId === currentConfirmationId) {
-          confirmationId = undefined;
-          confirmationAbortController = undefined;
-          confirmationRevoked = false;
-          if (grantId && preparationGrant?.id === grantId) {
-            preparationGrant = undefined;
-          }
-          updateStatus(ctx);
-          notify(
-            ctx,
-            revoked
-              ? "Supercompaction authorization was revoked."
-              : aborted
-                ? "Supercompaction was aborted."
-                : "Supercompaction confirmation was canceled.",
-            "warning",
-          );
-        }
-        return {
-          content: [
-            {
-              type: "text",
-              text: revoked
-                ? "Supercompaction authorization was revoked while confirmation was open. Do not retry automatically; wait for the user to reauthorize with /supercompact run, /supercompact agent-driven-allow, or /supercompact agent-driven-allow-once."
-                : aborted
-                  ? "Supercompaction was aborted before native compaction began. Wait for user direction."
-                  : "Supercompaction confirmation was canceled. Do not retry automatically; wait for user direction.",
-            },
-          ],
-          details: {
-            status: revoked ? "revoked" : aborted ? "aborted" : "canceled",
-          },
-        };
-      }
-
-      if (confirmationId !== currentConfirmationId) {
-        const aborted = abortedConfirmationIds.delete(currentConfirmationId);
-        return {
-          content: [
-            {
-              type: "text",
-              text: aborted
-                ? "Supercompaction was aborted before native compaction began. Wait for user direction."
-                : "Supercompaction authorization was revoked while confirmation was open. Do not retry automatically; wait for the user to reauthorize with /supercompact run, /supercompact agent-driven-allow, or /supercompact agent-driven-allow-once.",
-            },
-          ],
-          details: { status: aborted ? "aborted" : "revoked" },
-        };
-      }
-      if (confirmationRevoked) {
-        confirmationId = undefined;
-        confirmationAbortController = undefined;
-        confirmationRevoked = false;
-        updateStatus(ctx);
-        return {
-          content: [
-            {
-              type: "text",
-              text: "Supercompaction authorization was revoked while confirmation was open. Do not retry automatically; wait for the user to reauthorize with /supercompact run, /supercompact agent-driven-allow, or /supercompact agent-driven-allow-once.",
-            },
-          ],
-          details: { status: "revoked" },
-        };
-      }
-
-      confirmationId = undefined;
-      confirmationAbortController = undefined;
-      confirmationRevoked = false;
-      if (!confirmed) {
-        if (grantId && preparationGrant?.id === grantId) {
-          preparationGrant = undefined;
-        }
-        updateStatus(ctx);
-        notify(ctx, "Agent-driven supercompaction was declined.", "warning");
-        return {
-          content: [
-            {
-              type: "text",
-              text: "The user declined supercompaction. Do not retry automatically; wait for user direction.",
-            },
-          ],
-          details: { status: "declined" },
-        };
-      }
-
-      const stillAuthorized =
-        effectivePermission() !== "denied" ||
-        Boolean(
-          grantId &&
-          preparationGrant?.id === grantId &&
-          !preparationGrant.consumed &&
-          !preparationGrant.revoked,
-        );
-      if (!stillAuthorized) {
-        updateStatus(ctx);
-        return {
-          content: [
-            {
-              type: "text",
-              text: "Supercompaction authorization expired before confirmation completed. Do not retry automatically; wait for the user to reauthorize with /supercompact run, /supercompact agent-driven-allow, or /supercompact agent-driven-allow-once.",
-            },
-          ],
-          details: { status: "expired" },
-        };
-      }
-
-      const result = beginSupercompact("", preparation, ctx);
-      if (!result.started) {
-        if (grantId && preparationGrant?.id === grantId) {
-          preparationGrant = undefined;
-        }
-        updateStatus(ctx);
-        throw new Error(result.reason);
-      }
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: "Supercompaction confirmed and queued.",
-          },
-        ],
-        details: {
-          status: "queued",
-          continuation: preparation.expectedContinuation,
-          nextAction: preparation.nextAction,
-        },
-      };
     },
   });
 
@@ -2301,19 +1661,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     lastRequest = undefined;
     runPromptOptions = undefined;
     refreshLatestCompactionSummary(ctx);
-    const canceledPreparation = Boolean(
-      (preparationGrant && !preparationGrant.consumed) || confirmationId,
-    );
     const canceledOneShotPermission = Boolean(oneShotNoConfirmGrant);
     clearDecisionState(ctx);
     request = undefined;
-    preparationGrant = undefined;
     oneShotNoConfirmGrant = undefined;
-    confirmationAbortController?.abort();
-    confirmationId = undefined;
-    confirmationAbortController = undefined;
-    confirmationRevoked = false;
-    abortedConfirmationIds.clear();
     if (event.reason !== "reload") memory[SESSION_CHOICES] = {};
     choices = memory[SESSION_CHOICES] ??= {};
     resetAutomaticThresholds();
@@ -2329,9 +1680,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       );
     }
     updateStatus(ctx);
-    if (canceledPreparation) {
-      notify(ctx, "Pending pre-compaction preparation was canceled.");
-    }
     if (canceledOneShotPermission) {
       notify(ctx, "Pending one-shot agent-driven permission was canceled.");
     }
@@ -2343,26 +1691,14 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     lastRequest = undefined;
     runPromptOptions = undefined;
     latestCompactionSummaries = [];
-    const canceledPreparation = Boolean(
-      (preparationGrant && !preparationGrant.consumed) || confirmationId,
-    );
     const canceledOneShotPermission = Boolean(oneShotNoConfirmGrant);
     clearDecisionState(ctx);
     request = undefined;
-    preparationGrant = undefined;
     oneShotNoConfirmGrant = undefined;
-    confirmationAbortController?.abort();
-    confirmationId = undefined;
-    confirmationAbortController = undefined;
-    confirmationRevoked = false;
-    abortedConfirmationIds.clear();
     choices = {};
     resetAutomaticThresholds();
     applyConfiguredPolicy(ctx);
     updateStatus(ctx);
-    if (canceledPreparation) {
-      notify(ctx, "Pending pre-compaction preparation was canceled.");
-    }
     if (canceledOneShotPermission) {
       notify(ctx, "Pending one-shot agent-driven permission was canceled.");
     }
@@ -2382,13 +1718,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       request?.phase === "awaiting-summary" ||
       request?.phase === "checking"
         ? request.id
-        : undefined;
-    // Keep the preparation prompt until the request finishes. Removing it when
-    // the request starts would change the history before the preparation work,
-    // and the summary request would miss the prompt cache.
-    const activePreparationId =
-      preparationGrant && (request || !preparationGrant.consumed)
-        ? preparationGrant.id
         : undefined;
     const preserveActiveDecisionArtifacts =
       request?.phase === "awaiting-decision";
@@ -2410,11 +1739,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
     allMessages.forEach((message, index) => {
       if (isPreparationRequestMessage(message)) {
-        if (preparationIdFromDetails(message.details) === activePreparationId) {
-          messages.push(message);
-        } else {
-          changed = true;
-        }
+        changed = true;
         return;
       }
 
@@ -2577,7 +1902,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     // The context size below is still the old one.
     if (applied) return applied;
 
-    if (!automaticEnabled()) return;
+    // After an abort or an error, a request would stay in the queue.
+    if (event.outcome !== "completed" || !automaticEnabled()) return;
     const usage = ctx.getContextUsage();
     if (!usage || usage.tokens === null || usage.percent === null) return;
 
@@ -2587,18 +1913,20 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
 
     const forceReached = usage.percent >= configuredAutomatic.forceAtPercent;
+    // A section that is being compacted frees up space by itself.
     if (
-      request ||
-      confirmationId ||
-      oneShotNoConfirmGrant ||
-      (preparationGrant && preparationGrant.origin !== "automatic")
+      sectionJob &&
+      !(
+        forceReached &&
+        (sectionJob.state === "review" ||
+          (sectionJob.state === "picking" && sectionJob.run?.isAutomatic))
+      )
     ) {
-      if (forceReached) {
-        softThresholdAttempted = true;
-        forceThresholdAttempted = true;
-      } else {
-        softThresholdAttempted = true;
-      }
+      return;
+    }
+    if (request || oneShotNoConfirmGrant) {
+      softThresholdAttempted = true;
+      if (forceReached) forceThresholdAttempted = true;
       return;
     }
 
@@ -2611,7 +1939,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
     if (!softThresholdAttempted) {
       softThresholdAttempted = true;
-      startPreparation("", ctx, true);
+      startRun("", ctx, { isAutomatic: true });
     }
   });
 
@@ -2620,6 +1948,11 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       event.message.role === "assistant" &&
       event.message.stopReason === "aborted"
     ) {
+      if (sectionJob?.state === "picking") {
+        const what = sectionJob.run ? "Supercompaction" : "Section compaction";
+        dropSectionJob(ctx);
+        notify(ctx, `${what} was canceled.`, "warning");
+      }
       if (cancelPreNativeWorkflow(ctx)) {
         notify(
           ctx,
@@ -2733,13 +2066,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       });
       return;
     }
-    if (
-      preparationGrant?.origin === "automatic" &&
-      !preparationGrant.consumed
-    ) {
-      preparationGrant = undefined;
-      updateStatus(ctx);
-    }
   });
 
   // The summary, its next action and the choice to continue may be out of date
@@ -2756,7 +2082,9 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
   pi.on("agent_settled", (_event, ctx) => {
     runPromptOptions = undefined;
-    if (sectionJob?.state !== "picking") sectionMessageId = undefined;
+    // Until the summary is applied. That replaces the request, so the history
+    // changes only once.
+    if (!sectionJob && !request) sectionMessageId = undefined;
     continueWaitingSection();
     if (!request) return;
 
@@ -2864,88 +2192,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     notify(ctx, "Pending one-shot agent-driven permission was canceled.");
   };
 
-  const startPreparation = (
-    extraContext: string,
-    ctx: ExtensionContext,
-    automatic = false,
-    continuationOverride?: ContinuationAction,
-  ): void => {
-    if (!automatic) supersedeOneShotNoConfirmGrant(ctx);
-    if (request || confirmationId || preparationGrant) {
-      notify(
-        ctx,
-        "A supercompact preparation, confirmation, or compaction is already active.",
-        "warning",
-      );
-      return;
-    }
-
-    const unavailable = unavailableToolsMessage([AGENT_TOOL_NAME]);
-    if (unavailable) {
-      notify(ctx, unavailable, "error");
-      return;
-    }
-
-    const idle = ctx.isIdle();
-    const id = createId();
-    preparationGrant = {
-      id,
-      extraContext: extraContext.trim(),
-      origin: automatic ? "automatic" : "explicit",
-      consumed: false,
-      revoked: false,
-      ...(continuationOverride ? { continuationOverride } : {}),
-    };
-    updateStatus(ctx);
-
-    const notification = automatic
-      ? idle
-        ? "Automatic pre-compaction wrap started."
-        : "Automatic pre-compaction wrap queued; finishing the current tool batch first."
-      : idle
-        ? "Pre-compaction wrap started."
-        : "Pre-compaction wrap queued; finishing the current tool batch first.";
-    notify(
-      ctx,
-      [
-        notification,
-        ...(continuationOverride
-          ? [continuationOverrideNotification(continuationOverride)]
-          : []),
-        ...(extraContext.trim()
-          ? [`Extra instructions: ${extraContext.trim()}`]
-          : []),
-      ].join("\n"),
-    );
-
-    try {
-      pi.sendMessage(
-        {
-          customType: PREPARATION_REQUEST_TYPE,
-          content: buildPreparationPrompt(
-            extraContext,
-            automatic,
-            continuationOverride,
-            readLastPlan(ctx),
-          ),
-          display: false,
-          details: { version: 1, preparationId: id },
-        },
-        idle
-          ? { triggerTurn: true, deliverAs: "steer" }
-          : { deliverAs: "steer" },
-      );
-    } catch (error) {
-      preparationGrant = undefined;
-      updateStatus(ctx);
-      notify(
-        ctx,
-        `Supercompact preparation failed: ${withNoAutomaticRetry(error instanceof Error ? error.message : String(error))}`,
-        "error",
-      );
-    }
-  };
-
   const startForce = (
     extraContext: string,
     ctx: ExtensionContext,
@@ -2953,14 +2199,6 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     continuationOverride?: ContinuationAction,
   ): void => {
     if (!automatic) supersedeOneShotNoConfirmGrant(ctx);
-    if (confirmationId) {
-      notify(
-        ctx,
-        "Cannot force supercompaction while agent confirmation is open.",
-        "warning",
-      );
-      return;
-    }
     if (request) {
       notify(
         ctx,
@@ -2976,32 +2214,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       return;
     }
 
-    if (preparationGrant && !preparationGrant.consumed) {
-      if (preparationGrant.continuationOverride) {
-        notify(
-          ctx,
-          "Cannot force supercompaction while flagged preparation is active; use /supercompact abort first.",
-          "warning",
-        );
-        return;
-      }
-      if (!automatic || preparationGrant.origin === "automatic") {
-        preparationGrant = undefined;
-        updateStatus(ctx);
-        notify(ctx, "Pending pre-compaction preparation was canceled.");
-      } else {
-        notify(
-          ctx,
-          "Cannot force automatic supercompaction while explicit preparation is active.",
-          "warning",
-        );
-        return;
-      }
+    if (dropSectionJob(ctx)) {
+      notify(ctx, "The compaction that was under way was canceled.");
     }
 
     const result = beginSupercompact(
       extraContext.trim(),
-      undefined,
       ctx,
       automatic,
       continuationOverride,
@@ -3015,7 +2233,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   };
 
   const notifyPermission = (ctx: ExtensionContext, message: string): void => {
-    const unavailable = unavailableTools([AGENT_TOOL_NAME]);
+    const unavailable = unavailableTools([SECTION_TOOL_NAME]);
     if (unavailable.length === 0) {
       notify(ctx, message);
       return;
@@ -3037,15 +2255,15 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       ctx,
       alreadyAllowed
         ? "Agent-driven supercompaction requests are already allowed for this live session."
-        : "Agent-driven supercompaction requests are allowed for this live session and will not open a confirmation dialog.",
+        : "Agent-driven supercompaction requests are allowed for this live session.",
     );
   };
 
   const allowAgentRequestsOnce = (ctx: ExtensionContext): void => {
-    if (request || confirmationId || preparationGrant) {
+    if (request || sectionJob?.state === "picking") {
       notify(
         ctx,
-        "A supercompact preparation, confirmation, or compaction is already active; one-shot agent-driven permission was not armed.",
+        "A supercompaction is already active; one-shot agent-driven permission was not armed.",
         "warning",
       );
       return;
@@ -3061,7 +2279,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     if (effectivePermission() === "allowed-noconfirm") {
       notify(
         ctx,
-        "Agent-driven supercompaction requests are already allowed without a confirmation dialog by the effective configured or live-session permission; one-shot permission was not armed.",
+        "Agent-driven supercompaction requests are already allowed by the effective configured or live-session permission; one-shot permission was not armed.",
         "warning",
       );
       return;
@@ -3071,39 +2289,18 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     updateStatus(ctx);
     notifyPermission(
       ctx,
-      "One-shot agent-driven permission is armed for the next valid supercompaction request without a confirmation dialog.",
+      "One-shot agent-driven permission is armed for the next valid supercompaction request.",
     );
   };
 
   const denyAgentRequests = (ctx: ExtensionContext): void => {
     const permissionWasDenied = choices.permission === "denied";
     const canceledOneShotPermission = clearOneShotNoConfirmGrant(ctx);
-    const wasAlreadyDenied =
-      permissionWasDenied &&
-      !preparationGrant &&
-      !confirmationId &&
-      !canceledOneShotPermission;
+    const wasAlreadyDenied = permissionWasDenied && !canceledOneShotPermission;
     choices.permission = "denied";
 
-    const canceledConfirmation = cancelPendingConfirmation();
-    const canceledPreparation = Boolean(
-      preparationGrant &&
-      preparationGrant.origin === "explicit" &&
-      !preparationGrant.consumed,
-    );
-    if (canceledPreparation) {
-      preparationGrant = undefined;
-    } else if (
-      preparationGrant?.origin === "explicit" &&
-      preparationGrant.consumed
-    ) {
-      preparationGrant.revoked = true;
-    }
     updateStatus(ctx);
 
-    if (canceledConfirmation || canceledPreparation) {
-      notify(ctx, "Pending pre-compaction preparation was canceled.");
-    }
     if (canceledOneShotPermission) {
       notify(ctx, "Pending one-shot agent-driven permission was canceled.");
     }
@@ -3116,8 +2313,17 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   };
 
   const abortSupercompact = (ctx: ExtensionContext): void => {
+    // The agent's turn only prepares a compaction that does not come anymore.
+    const wasPreparing = sectionJob?.state === "picking" && !!sectionJob.run;
+    const wasRun = Boolean(sectionJob?.run);
     const hadSection = dropSectionJob(ctx);
-    if (hadSection) notify(ctx, "Section compaction was canceled.");
+    if (hadSection) {
+      notify(
+        ctx,
+        `${wasRun ? "Supercompaction" : "Section compaction"} was canceled.`,
+      );
+    }
+    if (wasPreparing && !ctx.isIdle()) ctx.abort();
     if (
       request &&
       (request.phase === "compacting" || request.compactionCompleted)
@@ -3130,16 +2336,9 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       return;
     }
 
-    const hadPreparation = Boolean(preparationGrant);
     const hadOneShotPermission = Boolean(oneShotNoConfirmGrant);
-    const hadConfirmation = Boolean(confirmationId);
     const hadRequest = Boolean(request);
-    if (
-      !hadPreparation &&
-      !hadOneShotPermission &&
-      !hadConfirmation &&
-      !hadRequest
-    ) {
+    if (!hadOneShotPermission && !hadRequest) {
       if (!hadSection) notify(ctx, "No supercompaction is active.", "error");
       return;
     }
@@ -3147,23 +2346,14 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     // The turn that interrupted a check is not part of the supercompaction.
     const isBetweenTurns =
       request?.phase === "checking" || request?.phase === "restarting";
-    const shouldAbortAgentTurn =
-      !isBetweenTurns &&
-      (hadRequest || ((hadPreparation || hadConfirmation) && !ctx.isIdle()));
-    if (confirmationId) abortedConfirmationIds.add(confirmationId);
-    confirmationAbortController?.abort();
-    confirmationId = undefined;
-    confirmationAbortController = undefined;
-    confirmationRevoked = false;
-    if (preparationGrant) preparationGrant.revoked = true;
-    preparationGrant = undefined;
+    const shouldAbortAgentTurn = !isBetweenTurns && hadRequest;
     oneShotNoConfirmGrant = undefined;
     dropRequest(ctx);
     clearDecisionState(ctx);
     updateStatus(ctx);
     notify(
       ctx,
-      hadOneShotPermission && !hadPreparation && !hadConfirmation && !hadRequest
+      hadOneShotPermission && !hadRequest
         ? "Pending one-shot agent-driven permission was canceled."
         : "Supercompaction was aborted before native compaction began.",
     );
@@ -3208,6 +2398,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     // During a run, a change of what was sent would miss the prompt cache.
     if (ctx.isIdle()) sectionMessageId = undefined;
     if (ctx.hasUI) ctx.ui.setWidget(SECTION_WIDGET_KEY, undefined);
+    updateStatus(ctx);
     return true;
   };
 
@@ -3352,7 +2543,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     current: SupercompactRequest,
     ctx: ExtensionContext,
   ): Promise<void> => {
-    const { summary, action, preparation } = current;
+    const { summary, action } = current;
     if (!summary || !action) return;
     const controller = new AbortController();
     current.phase = "checking";
@@ -3379,14 +2570,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         handoff: {
           summary,
           continuation: action,
-          nextAction: preparation?.nextAction,
-          extraContext: [
-            current.extraContext,
-            preparation?.runExtraContext,
-            preparation?.agentExtraContext,
-          ]
-            .filter(Boolean)
-            .join("\n"),
+          extraContext: current.extraContext,
         },
         askChecker: checker.ask,
         askWriter: (thread) => {
@@ -3422,14 +2606,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     interrupted: SupercompactRequest,
     ctx: ExtensionContext,
   ): void => {
-    clearConsumedPreparation();
     // Its summary stays hidden, unless the restart fails.
     request = undefined;
     const result = beginSupercompact(
-      interrupted.extraContext ||
-        interrupted.preparation?.runExtraContext ||
-        "",
-      undefined,
+      interrupted.extraContext,
       ctx,
       interrupted.automaticForce,
       interrupted.continuationOverride,
@@ -3447,12 +2627,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     notify(ctx, result.reason, "error");
   };
 
-  const supercompactionIsActive = (): boolean =>
-    Boolean(
-      request ||
-      confirmationId ||
-      (preparationGrant && !preparationGrant.consumed),
-    );
+  const supercompactionIsActive = (): boolean => Boolean(request);
 
   const createPart = (
     { rows }: SectionRows,
@@ -3504,11 +2679,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         if (
           entry.type === "custom_message" &&
           sectionMessageId &&
-          requestIdFromDetails(entry.details) === sectionMessageId &&
-          typeof entry.content === "string"
+          requestIdFromDetails(entry.details) === sectionMessageId
         ) {
-          const content = buildUsedRequest(entry.content);
-          return [{ targetId, replacement: { content } }];
+          const used = isRecord(entry.details) && entry.details.used;
+          return typeof used === "string"
+            ? [{ targetId, replacement: { content: used } }]
+            : [];
         }
         return [];
       });
@@ -3532,7 +2708,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
    * Create it before the changes count: the size is known until then.
    */
   const createAppliedMessage = (
-    { ctx, compactNext }: SectionJob,
+    { ctx, compactNext, run }: SectionJob,
     { changes }: ReturnType<typeof buildJobChanges>,
     hasStopped: boolean,
     isPending = false,
@@ -3552,6 +2728,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         size,
         compactNext,
         hasStopped,
+        waits: run?.waits,
         isPending,
       }),
       display: false,
@@ -3581,11 +2758,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
    */
   const applyDuringRun = (event: TurnEndEvent) => {
     const job = sectionJob;
-    if (
-      job?.state !== "waiting" ||
-      event.outcome !== "completed" ||
-      supercompactionIsActive()
-    ) {
+    if (job?.state !== "waiting" || event.outcome !== "completed") {
       return undefined;
     }
     const isLastStep = event.toolResults.length === 0;
@@ -3599,7 +2772,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const message = createAppliedMessage(job, all, isLastStep);
     return {
       entries: [...entries, { type: "custom_message" as const, ...message }],
-      ...(isLastStep ? { continue: true } : {}),
+      ...(isLastStep && !job.run?.waits ? { continue: true } : {}),
     };
   };
 
@@ -3610,7 +2783,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       job.state = "waiting";
       showSectionProgress(job, "Waiting for the agent's next step");
     };
-    if (!ctx.isIdle() || supercompactionIsActive()) {
+    if (!ctx.isIdle()) {
       wait();
       return;
     }
@@ -3639,7 +2812,9 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       dropSectionJob(ctx);
       // Takes the place of Pi's "Navigated to selected point".
       notifyApplied(ctx, all.changes.length);
-      if (job.agentGoesOn) pi.sendMessage(message, { triggerTurn: true });
+      if (job.agentGoesOn) {
+        pi.sendMessage(message, { triggerTurn: !job.run?.waits });
+      }
     } else if (!ctx.isIdle()) {
       // A turn started at the same moment.
       wait();
@@ -3654,7 +2829,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
   /** Not during a turn: the conversation would end in a call without a result. */
   const startQueuedSection = (): void => {
-    if (sectionJob?.state !== "queued" || supercompactionIsActive()) return;
+    if (sectionJob?.state !== "queued") return;
     sectionJob.state = "summarizing";
     void summarizeInBackground(sectionJob);
   };
@@ -3726,7 +2901,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     part: SectionPart,
     sent: ContextMessage[],
   ): Promise<string | undefined> => {
-    const { ctx, controller, source, parts, agentPick } = job;
+    const { ctx, controller, source, parts, agentPick, run } = job;
     const { pick, entryIds, instructions } = part;
     const { rows } = source;
     let side: ReturnType<typeof openSideConversations> | undefined;
@@ -3754,7 +2929,14 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       );
       if (sectionJob !== job) return undefined;
       part.summary = summary;
-      return summary.openPoints && agentPick
+      if (summary.openPoints && run && !(reviewSections && job.commandCtx)) {
+        notify(
+          ctx,
+          "The checker still objects to the summary. Its latest version is used. To bring the messages back, run /supercompact section --undo.",
+          "warning",
+        );
+      }
+      return summary.openPoints && agentPick && !run
         ? "the writer and the checker did not agree on the summary"
         : measurePart(job, part, summary.text).problem;
     } catch (error) {
@@ -3773,20 +2955,20 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       ? "This version of Pi cannot compact a section."
       : !ctx.model
         ? "No model is selected."
-        : !ctx.isIdle()
-          ? SECTION_NEEDS_IDLE
-          : supercompactionIsActive()
-            ? "Another supercompaction is active."
-            : pickable === 0
-              ? "There are no messages to compact."
-              : undefined;
+        : supercompactionIsActive()
+          ? "Another supercompaction is active."
+          : pickable === 0
+            ? "There are no messages to compact."
+            : undefined;
 
   const pickSection = async (
     instructions: string,
     ctx: ExtensionCommandContext,
   ): Promise<void> => {
     const source = readSectionRows(ctx);
-    const obstacle = findSectionObstacle(source.rows.length, ctx);
+    const obstacle =
+      (ctx.isIdle() ? undefined : SECTION_NEEDS_IDLE) ??
+      findSectionObstacle(source.rows.length, ctx);
     if (obstacle) {
       notify(ctx, obstacle, "error");
       return;
@@ -3817,35 +2999,35 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   };
 
   /** The agent answers with its tool, now or after it has asked the user. */
-  const letAgentPickSection = (
-    hint: string,
-    ctx: ExtensionCommandContext,
+  const askForSections = (
+    job: SectionRequest,
+    source: SectionRows,
+    request: { content: string; used: string },
   ): void => {
-    const source = readSectionRows(ctx);
-    const obstacle =
-      findSectionObstacle(listRows(source).length, ctx) ??
-      unavailableToolsMessage([SECTION_TOOL_NAME]);
-    if (obstacle) {
-      notify(ctx, obstacle, "error");
-      return;
-    }
-
-    sectionJob = { state: "picking", ctx };
+    const { ctx } = job;
+    sectionJob = job;
     sectionList = { source };
+    updateStatus(ctx);
     // No spinner: it may be waiting for the user.
-    ctx.ui.setWidget(SECTION_WIDGET_KEY, [
-      "The agent is picking a section (/supercompact abort to cancel)",
-    ]);
+    if (ctx.hasUI) {
+      ctx.ui.setWidget(SECTION_WIDGET_KEY, [
+        job.run
+          ? "The agent is preparing supercompaction (/supercompact abort to cancel)"
+          : "The agent is picking a section (/supercompact abort to cancel)",
+      ]);
+    }
     try {
       sectionMessageId = createId();
       pi.sendMessage(
         {
           customType: SECTION_REQUEST_TYPE,
-          content: buildPickRequest(source, hint, readLastPlan(ctx)),
+          content: request.content,
           display: false,
-          details: { requestId: sectionMessageId },
+          details: { requestId: sectionMessageId, used: request.used },
         },
-        { triggerTurn: true },
+        ctx.isIdle()
+          ? { triggerTurn: true, deliverAs: "steer" }
+          : { deliverAs: "steer" },
       );
     } catch (error) {
       dropSectionJob(ctx);
@@ -3855,6 +3037,80 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         "error",
       );
     }
+  };
+
+  const letAgentPickSection = (
+    hint: string,
+    ctx: ExtensionCommandContext,
+  ): void => {
+    const source = readSectionRows(ctx);
+    const obstacle =
+      (ctx.isIdle() ? undefined : SECTION_NEEDS_IDLE) ??
+      findSectionObstacle(listRows(source).length, ctx) ??
+      unavailableToolsMessage([SECTION_TOOL_NAME]);
+    if (obstacle) {
+      notify(ctx, obstacle, "error");
+      return;
+    }
+    askForSections({ state: "picking", ctx, commandCtx: ctx }, source, {
+      content: buildPickRequest(source, hint, readLastPlan(ctx)),
+      used: buildUsedRequest("pick", hint),
+    });
+  };
+
+  /** Compact everything before the current topic. The agent prepares first. */
+  const startRun = (
+    extraContext: string,
+    ctx: ExtensionContext,
+    options: {
+      isAutomatic?: boolean;
+      continuation?: ContinuationAction;
+      commandCtx?: ExtensionCommandContext;
+    },
+  ): void => {
+    const { isAutomatic = false, continuation, commandCtx } = options;
+    const hint = extraContext.trim();
+    const isIdle = ctx.isIdle();
+    const all = readSectionRows(ctx);
+    const source = isIdle ? all : leaveOutLatestRows(all, 0);
+    const obstacle =
+      (sectionJob ? "Another compaction is under way." : undefined) ??
+      findSectionObstacle(listRows(source).length, ctx) ??
+      unavailableToolsMessage([SECTION_TOOL_NAME]);
+    if (obstacle) {
+      notify(ctx, obstacle, isAutomatic ? "warning" : "error");
+      return;
+    }
+    if (!isAutomatic) supersedeOneShotNoConfirmGrant(ctx);
+    notify(
+      ctx,
+      [
+        `${isAutomatic ? "Automatic supercompaction" : "Supercompaction"} ${isIdle ? "started" : "follows the agent's current step"}.`,
+        ...(continuation
+          ? [continuationOverrideNotification(continuation)]
+          : []),
+        ...(hint ? [`Extra instructions: ${hint}`] : []),
+      ].join("\n"),
+    );
+    askForSections(
+      {
+        state: "picking",
+        ctx,
+        // Only Pi's terminal interface can change an idle session.
+        commandCtx: ctx.mode === "tui" ? commandCtx : undefined,
+        run: { waits: continuation === "stop", isAutomatic },
+      },
+      source,
+      {
+        content: buildRunRequest(source, {
+          hint,
+          isAutomatic,
+          continuation,
+          lastPlan: readLastPlan(ctx),
+        }),
+        used: buildUsedRequest(isAutomatic ? "automatic" : "run", hint),
+      },
+    );
   };
 
   const confirmSections = async (job: SectionJob): Promise<void> => {
@@ -3981,8 +3237,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       return;
     }
 
-    const run = "Run pre-compaction wrap";
-    const force = "Force supercompaction now";
+    const run = "Compact everything before the current topic";
+    const force = "Force a full compaction now, with Pi's compaction";
     const section = "Compact a section";
     const allow = "Allow agent-driven requests for this session";
     const allowOnce = "Allow the next agent-driven request";
@@ -3990,7 +3246,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const automatic = automaticEnabled()
       ? "Disable automatic supercompact for this session"
       : "Enable automatic supercompact for this session";
-    const abort = "Abort active pre-native supercompaction";
+    const abort = "Abort the active supercompaction";
     const cancel = "Cancel";
     const choice = await ctx.ui.select("Supercompact", [
       run,
@@ -4006,10 +3262,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
     if (choice === run) {
       const extraContext = await showContextEditor(
-        "Optional context for the pre-compaction wrap",
+        "Optional context for the preparation and the summary",
         ctx,
       );
-      if (extraContext !== undefined) startPreparation(extraContext, ctx);
+      if (extraContext !== undefined) {
+        startRun(extraContext, ctx, { commandCtx: ctx });
+      }
     } else if (choice === force) {
       const extraContext = await showContextEditor(
         "Optional extra context for the super-summary",
@@ -4061,12 +3319,12 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
           value: "run",
           label: "run [-c | --continue | -s | --stop]",
           description:
-            "Prepare a checkpoint; use flags to override continuation",
+            "Prepare, then compact everything before the current topic",
         },
         {
           value: "force",
           label: "force [-c | --continue | -s | --stop]",
-          description: "Compact now; use flags to override continuation",
+          description: "Compact now, with Pi's compaction and no preparation",
         },
         {
           value: "section",
@@ -4100,7 +3358,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         },
         {
           value: "agent-driven-deny",
-          description: "Deny agent requests and cancel pending supercompaction",
+          description: "Stop the agent from compacting by itself",
         },
         {
           value: "status",
@@ -4142,12 +3400,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
           return;
         }
         if (action === "run") {
-          startPreparation(
-            parsed.extraContext,
-            ctx,
-            false,
-            parsed.continuationOverride,
-          );
+          startRun(parsed.extraContext, ctx, {
+            commandCtx: ctx,
+            continuation: parsed.continuationOverride,
+          });
         } else {
           startForce(
             parsed.extraContext,

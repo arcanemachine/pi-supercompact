@@ -1,22 +1,20 @@
 import {
+  SessionManager,
   SettingsManager,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import extension, {
-  buildConfirmationText,
   buildContinuationMessage,
   buildDecisionPrompt,
-  buildPreparationPrompt,
   buildSummaryPrompt,
-  previewConfirmationValue,
   resolveConfiguredPolicy,
 } from "../src/index.js";
 
 type Handler = (event: any, ctx: any) => any;
 
-const PREPARATION_REQUEST_TYPE = "pi-supercompact:preparation-request";
+const RUN_REQUEST_TYPE = "pi-supercompact:section-request";
 const DECISION_REQUEST_TYPE = "pi-supercompact:decision-request";
 const SUMMARY_REQUEST_TYPE = "pi-supercompact:summary-request";
 const CONTEXT_MESSAGE_TYPE = "pi-supercompact:context";
@@ -25,8 +23,8 @@ const SESSION_CHOICES = Symbol.for(
   "arcanemachine.pi-supercompact.session-choices",
 );
 const DECISION_TOOL_NAME = "record_supercompact_decision";
-const AGENT_TOOL_NAME = "supercompact";
-const SECTION_TOOL_NAME = "supercompact_section";
+/** The tool that the agent compacts with. */
+const AGENT_TOOL_NAME = "supercompact_section";
 const PROJECT_CWD = "/workspace/test-project";
 
 interface HarnessOptions {
@@ -37,7 +35,6 @@ interface HarnessOptions {
   projectTrusted?: boolean;
   globalConfig?: string;
   projectConfig?: string;
-  confirmed?: boolean;
   flags?: Record<string, boolean>;
   contextUsage?:
     | { tokens: number | null; contextWindow: number; percent: number | null }
@@ -135,22 +132,30 @@ function createHarness(options: HarnessOptions = {}) {
     sendMessage,
   } as unknown as ExtensionAPI;
 
+  const session = SessionManager.inMemory(PROJECT_CWD);
+  // Long enough that the agent has something to pick from.
+  for (const answer of ["an answer ".repeat(9000), "a ".repeat(45000)]) {
+    session.appendMessage({ role: "user", content: "a request", timestamp: 0 });
+    session.appendMessage(assistantMessage(answer).message as any);
+  }
+
   const ctx = {
     cwd: PROJECT_CWD,
     mode: "tui",
+    model: { provider: "test", id: "test" },
     hasUI: options.hasUI ?? true,
     isProjectTrusted: vi.fn(() => options.projectTrusted ?? true),
     isIdle: vi.fn(() => options.idle ?? true),
-    sessionManager: {
+    sessionManager: Object.assign(session, {
       getBranch: vi.fn(() => [...sessionEntries]),
       getEntries: vi.fn(() => [...sessionEntries]),
       getSessionFile: vi.fn((): string | undefined => "/sessions/test.jsonl"),
-    },
+    }),
     ui: {
+      setWidget: vi.fn(),
       notify: vi.fn(),
       select: vi.fn(),
       editor: vi.fn(),
-      confirm: vi.fn().mockResolvedValue(options.confirmed ?? true),
       setStatus: vi.fn(),
       setWorkingMessage: vi.fn(),
       setHiddenThinkingLabel: vi.fn(),
@@ -179,7 +184,8 @@ function createHarness(options: HarnessOptions = {}) {
     ) => {
       contextUsage = usage;
     },
-    triggerTurnEnd: () => handlers.get("turn_end")?.({}, ctx),
+    triggerTurnEnd: (outcome = "completed") =>
+      handlers.get("turn_end")?.({ outcome }, ctx),
     decisionTool: () => {
       const tool = tools.get(DECISION_TOOL_NAME);
       if (!tool) throw new Error("decision tool not registered");
@@ -209,16 +215,6 @@ function createHarness(options: HarnessOptions = {}) {
         ([message]) => message.customType === customType,
       ),
   };
-}
-
-function createConfirmationHarness(
-  options: Omit<HarnessOptions, "globalConfig"> = {},
-) {
-  return createHarness({
-    ...options,
-    globalConfig:
-      '{"agentRequestsAllowed":true,"agentRequestsRequireConfirmation":true}',
-  });
 }
 
 function customMessage(requestMessage: any) {
@@ -293,23 +289,7 @@ function toolResultMessage(
   };
 }
 
-function publicParams(
-  overrides: Partial<{
-    continuation: "continue" | "stop";
-    nextAction: string;
-    compactNext: string;
-    extraContext: string;
-  }> = {},
-) {
-  return {
-    continuation: "continue" as const,
-    nextAction: "Continue the authorized implementation.",
-    compactNext: "After the release.",
-    ...overrides,
-  };
-}
-
-async function beginPreparation(
+async function startRun(
   harness: ReturnType<typeof createHarness>,
   extraContext = "",
   continuationOverride?: "continue" | "stop",
@@ -317,25 +297,16 @@ async function beginPreparation(
   const flag = continuationOverride ? ` --${continuationOverride}` : "";
   const context = extraContext ? ` ${extraContext}` : "";
   await harness.command().handler(`run${flag}${context}`, harness.ctx);
-  const message = harness.messages(PREPARATION_REQUEST_TYPE).at(-1);
-  if (!message) throw new Error("preparation request not sent");
+  const message = harness.messages(RUN_REQUEST_TYPE).at(-1);
+  if (!message) throw new Error("request not sent");
   return message;
 }
 
-async function confirmPreparation(
-  harness: ReturnType<typeof createHarness>,
-  overrides: Parameters<typeof publicParams>[0] = {},
-) {
-  const result = await harness
+/** Fails if the agent may not compact. */
+async function requestList(harness: ReturnType<typeof createHarness>) {
+  return harness
     .agentTool()
-    .execute(
-      "agent-1",
-      publicParams(overrides),
-      undefined,
-      undefined,
-      harness.ctx,
-    );
-  return result;
+    .execute("agent-1", {}, undefined, undefined, harness.ctx);
 }
 
 async function executeDecision(
@@ -370,26 +341,6 @@ async function recordDecision(
   if (!summary) throw new Error("summary request not sent");
   harness.handlers.get("message_end")?.(customMessage(summary), harness.ctx);
   return result;
-}
-
-async function beginPreparedSummary(
-  harness: ReturnType<typeof createHarness>,
-  options: {
-    runContext?: string;
-    params?: Parameters<typeof publicParams>[0];
-    continuationOverride?: "continue" | "stop";
-  } = {},
-) {
-  await beginPreparation(
-    harness,
-    options.runContext,
-    options.continuationOverride,
-  );
-  await confirmPreparation(harness, options.params);
-  const message = harness.messages(SUMMARY_REQUEST_TYPE).at(-1);
-  if (!message) throw new Error("summary request not sent");
-  harness.handlers.get("message_end")?.(customMessage(message), harness.ctx);
-  return message;
 }
 
 async function beginForceSummary(
@@ -442,16 +393,6 @@ async function finishQueuedSupercompact(
   await compactSuccessfully(harness);
 }
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
 beforeEach(() => {
   vi.restoreAllMocks();
   vi.clearAllMocks();
@@ -476,14 +417,14 @@ describe("commands and menu", () => {
     await harness.command().handler("", harness.ctx);
 
     expect(harness.ctx.ui.select).toHaveBeenCalledWith("Supercompact", [
-      "Run pre-compaction wrap",
-      "Force supercompaction now",
+      "Compact everything before the current topic",
+      "Force a full compaction now, with Pi's compaction",
       "Compact a section",
       "Allow agent-driven requests for this session",
       "Allow the next agent-driven request",
       "Deny agent-driven supercompaction requests for this session",
       "Enable automatic supercompact for this session",
-      "Abort active pre-native supercompaction",
+      "Abort the active supercompaction",
       "Cancel",
     ]);
   });
@@ -500,8 +441,7 @@ describe("commands and menu", () => {
       "pi-supercompact",
       "Supercompact: agent-driven-allow 🗜️ ",
     );
-    await confirmPreparation(harness);
-    expect(harness.ctx.ui.confirm).not.toHaveBeenCalled();
+    await requestList(harness);
   });
 
   it("selecting one-shot allow in the menu arms one request", async () => {
@@ -516,33 +456,36 @@ describe("commands and menu", () => {
       "pi-supercompact",
       "Supercompact: agent-driven-allow-once 🗜️ ",
     );
-    const result = await confirmPreparation(harness);
-    expect(result.details.authorization).toBe("one-shot-no-confirm");
-    expect(harness.ctx.ui.confirm).not.toHaveBeenCalled();
+    const result = await requestList(harness);
+    expect(result.content[0].text).toContain("Each number is a message");
   });
 
   it("2. menu run opens the editor and starts preparation only", async () => {
     const harness = createHarness();
-    harness.ctx.ui.select.mockResolvedValue("Run pre-compaction wrap");
+    harness.ctx.ui.select.mockResolvedValue(
+      "Compact everything before the current topic",
+    );
     harness.ctx.ui.editor.mockResolvedValue("focus on context");
 
     await harness.command().handler("", harness.ctx);
 
     expect(harness.ctx.ui.editor).toHaveBeenCalledOnce();
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(1);
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(1);
     expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(0);
     expect(harness.ctx.compact).not.toHaveBeenCalled();
   });
 
   it("3. menu force opens the editor and starts the decision phase immediately", async () => {
     const harness = createHarness();
-    harness.ctx.ui.select.mockResolvedValue("Force supercompaction now");
+    harness.ctx.ui.select.mockResolvedValue(
+      "Force a full compaction now, with Pi's compaction",
+    );
     harness.ctx.ui.editor.mockResolvedValue("force context");
 
     await harness.command().handler("", harness.ctx);
 
     expect(harness.ctx.ui.editor).toHaveBeenCalledOnce();
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(0);
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(0);
     expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(1);
     await beginDecision(harness);
     await recordDecision(harness, "stop");
@@ -554,7 +497,7 @@ describe("commands and menu", () => {
   it("4. explicit run accepts multiline extra context", async () => {
     const harness = createHarness();
     await harness.command().handler("run first line\nsecond line", harness.ctx);
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)[0].content).toContain(
+    expect(harness.messages(RUN_REQUEST_TYPE)[0].content).toContain(
       "first line\nsecond line",
     );
   });
@@ -573,11 +516,11 @@ describe("commands and menu", () => {
 
   it("accepts a leading continuation flag before extra context", async () => {
     const run = createHarness();
-    await beginPreparation(run, "preserve context", "stop");
-    expect(run.messages(PREPARATION_REQUEST_TYPE)[0].content).toContain(
-      "User set --stop",
+    await startRun(run, "preserve context", "stop");
+    expect(run.messages(RUN_REQUEST_TYPE)[0].content).toContain(
+      "The user set --stop",
     );
-    expect(run.messages(PREPARATION_REQUEST_TYPE)[0].content).toContain(
+    expect(run.messages(RUN_REQUEST_TYPE)[0].content).toContain(
       "preserve context",
     );
 
@@ -601,7 +544,7 @@ describe("commands and menu", () => {
       .command()
       .handler("run --stop do not do anything after compaction", run.ctx);
     expect(run.ctx.ui.notify).toHaveBeenLastCalledWith(
-      "Pre-compaction wrap started.\nContinuation override: --stop (wait after compaction).\nExtra instructions: do not do anything after compaction",
+      "Supercompaction started.\nContinuation override: --stop (wait after compaction).\nExtra instructions: do not do anything after compaction",
       "info",
     );
 
@@ -618,7 +561,7 @@ describe("commands and menu", () => {
       .command()
       .handler("run -s do not do anything after compaction", shorthandStop.ctx);
     expect(shorthandStop.ctx.ui.notify).toHaveBeenLastCalledWith(
-      "Pre-compaction wrap started.\nContinuation override: --stop (wait after compaction).\nExtra instructions: do not do anything after compaction",
+      "Supercompaction started.\nContinuation override: --stop (wait after compaction).\nExtra instructions: do not do anything after compaction",
       "info",
     );
 
@@ -658,12 +601,12 @@ describe("commands and menu", () => {
         [
           "run",
           "run [-c | --continue | -s | --stop]",
-          "Prepare a checkpoint; use flags to override continuation",
+          "Prepare, then compact everything before the current topic",
         ],
         [
           "force",
           "force [-c | --continue | -s | --stop]",
-          "Compact now; use flags to override continuation",
+          "Compact now, with Pi's compaction and no preparation",
         ],
         [
           "section",
@@ -695,7 +638,7 @@ describe("commands and menu", () => {
         [
           "agent-driven-deny",
           "agent-driven-deny",
-          "Deny agent requests and cancel pending supercompaction",
+          "Stop the agent from compacting by itself",
         ],
         ["status", "status", "Show or hide the footer status"],
         ["status show", "status show", "Show the footer status"],
@@ -781,10 +724,10 @@ describe("commands and menu", () => {
   it("8. run and force work headlessly while the menu requires UI", async () => {
     const harness = createHarness({ hasUI: false });
     await harness.command().handler("", harness.ctx);
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(0);
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(0);
 
     await harness.command().handler("run", harness.ctx);
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(1);
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(1);
 
     await harness.command().handler("force headless", harness.ctx);
     expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(1);
@@ -909,7 +852,9 @@ describe("configuration and live-session permission", () => {
     const harness = createHarness({
       settingsErrors: [{ scope: "global", error: new Error("malformed JSON") }],
     });
-    await expect(confirmPreparation(harness)).rejects.toThrow("not authorized");
+    await expect(requestList(harness)).rejects.toThrow(
+      "needs the user's permission",
+    );
     expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
       expect.stringContaining("unable to load settings"),
       "warning",
@@ -922,12 +867,24 @@ describe("configuration and live-session permission", () => {
       "read",
       "bash",
       DECISION_TOOL_NAME,
-      SECTION_TOOL_NAME,
       AGENT_TOOL_NAME,
     ]);
-    await expect(confirmPreparation(harness)).rejects.toThrow(
+    await expect(requestList(harness)).rejects.toThrow(
       /\/supercompact (run|agent-driven-allow(?:-once)?)/,
     );
+  });
+
+  it("does not let the agent compact by itself if settings want a confirmation", async () => {
+    const harness = createHarness({
+      globalConfig: '{"agentRequestsAllowed":true}',
+      projectConfig: '{"agentRequestsRequireConfirmation":true}',
+    });
+    await expect(requestList(harness)).rejects.toThrow(
+      "needs the user's permission",
+    );
+
+    await harness.command().handler("agent-driven-allow", harness.ctx);
+    await expect(requestList(harness)).resolves.toBeTruthy();
   });
 
   it("10. global true and false control permission, not schemas", async () => {
@@ -938,10 +895,10 @@ describe("configuration and live-session permission", () => {
       globalConfig: '{"agentRequestsAllowed":false}',
     });
     expect(allowed.activeTools()).toEqual(denied.activeTools());
-    await expect(confirmPreparation(allowed)).resolves.toMatchObject({
-      details: { status: "queued" },
-    });
-    await expect(confirmPreparation(denied)).rejects.toThrow("not authorized");
+    await expect(requestList(allowed)).resolves.toBeTruthy();
+    await expect(requestList(denied)).rejects.toThrow(
+      "needs the user's permission",
+    );
   });
 
   it("11. trusted project permission overrides global permission", async () => {
@@ -953,10 +910,10 @@ describe("configuration and live-session permission", () => {
       globalConfig: '{"agentRequestsAllowed":true}',
       projectConfig: '{"agentRequestsAllowed":false}',
     });
-    await expect(confirmPreparation(allowed)).resolves.toMatchObject({
-      details: { status: "queued" },
-    });
-    await expect(confirmPreparation(denied)).rejects.toThrow("not authorized");
+    await expect(requestList(allowed)).resolves.toBeTruthy();
+    await expect(requestList(denied)).rejects.toThrow(
+      "needs the user's permission",
+    );
     expect(allowed.activeTools()).toEqual(denied.activeTools());
   });
 
@@ -966,9 +923,7 @@ describe("configuration and live-session permission", () => {
       projectConfig: '{"agentRequestsAllowed":false}',
       projectTrusted: false,
     });
-    await expect(confirmPreparation(harness)).resolves.toMatchObject({
-      details: { status: "queued" },
-    });
+    await expect(requestList(harness)).resolves.toBeTruthy();
   });
 
   it("13. invalid and unrecognized permission config fail closed", async () => {
@@ -979,9 +934,11 @@ describe("configuration and live-session permission", () => {
     const unrecognized = createHarness({
       globalConfig: '{"unrecognizedPermission":true}',
     });
-    await expect(confirmPreparation(invalid)).rejects.toThrow("not authorized");
-    await expect(confirmPreparation(unrecognized)).rejects.toThrow(
-      "not authorized",
+    await expect(requestList(invalid)).rejects.toThrow(
+      "needs the user's permission",
+    );
+    await expect(requestList(unrecognized)).rejects.toThrow(
+      "needs the user's permission",
     );
     expect(invalid.ctx.ui.notify).toHaveBeenCalledWith(
       expect.stringContaining("Ignoring invalid supercompact config"),
@@ -997,9 +954,7 @@ describe("configuration and live-session permission", () => {
     const reads = (SettingsManager.create as any).mock.calls.length;
     await harness.command().handler("agent-driven-allow", harness.ctx);
     expect((SettingsManager.create as any).mock.calls).toHaveLength(reads);
-    await expect(confirmPreparation(harness)).resolves.toMatchObject({
-      details: { status: "queued" },
-    });
+    await expect(requestList(harness)).resolves.toBeTruthy();
   });
 
   it("15. deny overrides configured true only in memory", async () => {
@@ -1009,8 +964,8 @@ describe("configuration and live-session permission", () => {
     const reads = (SettingsManager.create as any).mock.calls.length;
     await harness.command().handler("agent-driven-deny", harness.ctx);
     expect((SettingsManager.create as any).mock.calls).toHaveLength(reads);
-    await expect(confirmPreparation(harness)).rejects.toThrow(
-      "explicitly denied",
+    await expect(requestList(harness)).rejects.toThrow(
+      "needs the user's permission",
     );
   });
 
@@ -1019,13 +974,11 @@ describe("configuration and live-session permission", () => {
       globalConfig: '{"agentRequestsAllowed":true}',
     });
     await harness.command().handler("agent-driven-deny", harness.ctx);
-    await expect(confirmPreparation(harness)).rejects.toThrow(
-      "explicitly denied",
+    await expect(requestList(harness)).rejects.toThrow(
+      "needs the user's permission",
     );
     harness.handlers.get("session_start")?.({ reason: "resume" }, harness.ctx);
-    await expect(confirmPreparation(harness)).resolves.toMatchObject({
-      details: { status: "queued" },
-    });
+    await expect(requestList(harness)).resolves.toBeTruthy();
   });
 
   it("17. repeated allow and deny keep stable, unique schemas", async () => {
@@ -1075,83 +1028,6 @@ describe("configuration and live-session permission", () => {
     );
   });
 
-  it("applies the configured agent confirmation policy", async () => {
-    const cases = [
-      {
-        config: '{"agentRequestsAllowed":true}',
-        expectsConfirmation: false,
-      },
-      {
-        config:
-          '{"agentRequestsAllowed":true,"agentRequestsRequireConfirmation":true}',
-        expectsConfirmation: true,
-      },
-      {
-        config:
-          '{"agentRequestsAllowed":true,"agentRequestsRequireConfirmation":false}',
-        expectsConfirmation: false,
-      },
-      {
-        config: '{"requireConfirmation":true,"agentRequestsAllowed":true}',
-        expectsConfirmation: false,
-      },
-    ];
-
-    for (const { config, expectsConfirmation } of cases) {
-      const harness = createHarness({ globalConfig: config });
-      const result = await confirmPreparation(harness);
-      expect(harness.ctx.ui.confirm.mock.calls.length > 0).toBe(
-        expectsConfirmation,
-      );
-      if (!expectsConfirmation) {
-        expect(result.details.authorization).toBe("configured-no-confirm");
-      }
-    }
-  });
-
-  it("prepared run bypasses confirmation regardless of configuration", async () => {
-    const headless = createHarness({
-      hasUI: false,
-      globalConfig:
-        '{"agentRequestsAllowed":true,"agentRequestsRequireConfirmation":true}',
-    });
-    await beginPreparation(headless);
-    const headlessResult = await confirmPreparation(headless);
-    expect(headless.ctx.ui.confirm).not.toHaveBeenCalled();
-    expect(headlessResult.details.authorization).toBe("prepared-no-confirm");
-
-    const confirmRequired = createHarness({
-      globalConfig:
-        '{"agentRequestsAllowed":true,"agentRequestsRequireConfirmation":false}',
-    });
-    await beginPreparation(confirmRequired);
-    const result = await confirmPreparation(confirmRequired);
-    expect(confirmRequired.ctx.ui.confirm).not.toHaveBeenCalled();
-    expect(result.details.authorization).toBe("prepared-no-confirm");
-  });
-
-  it("lets confirmation-only config govern neither agent requests nor prepared runs", async () => {
-    const harness = createHarness({
-      hasUI: false,
-      globalConfig: '{"agentRequestsRequireConfirmation":true}',
-    });
-    await expect(confirmPreparation(harness)).rejects.toThrow("not authorized");
-    await beginPreparation(harness);
-    await expect(confirmPreparation(harness)).resolves.toMatchObject({
-      details: { authorization: "prepared-no-confirm" },
-    });
-  });
-
-  it("deep-merges trusted project configuration over global policy", async () => {
-    const harness = createHarness({
-      globalConfig: '{"agentRequestsAllowed":true}',
-      projectConfig: '{"agentRequestsRequireConfirmation":true}',
-    });
-    const result = await confirmPreparation(harness);
-    expect(harness.ctx.ui.confirm).toHaveBeenCalledOnce();
-    expect(result.details.status).toBe("queued");
-  });
-
   it("fails closed for invalid agent confirmation settings", async () => {
     for (const invalidProperty of ["agentRequestsRequireConfirmation"]) {
       const harness = createHarness({
@@ -1160,8 +1036,8 @@ describe("configuration and live-session permission", () => {
           [invalidProperty]: "no",
         }),
       });
-      await expect(confirmPreparation(harness)).rejects.toThrow(
-        "not authorized",
+      await expect(requestList(harness)).rejects.toThrow(
+        "needs the user's permission",
       );
       expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
         expect.stringContaining(`${invalidProperty} must be true or false`),
@@ -1169,144 +1045,14 @@ describe("configuration and live-session permission", () => {
       );
     }
   });
-
-  it("restores configured permission after session overrides on a non-reload initialization", async () => {
-    const harness = createHarness({
-      globalConfig: '{"agentRequestsAllowed":true}',
-    });
-    await harness.command().handler("agent-driven-allow", harness.ctx);
-    harness.handlers.get("session_start")?.({ reason: "resume" }, harness.ctx);
-    const result = await confirmPreparation(harness);
-    expect(harness.ctx.ui.confirm).not.toHaveBeenCalled();
-    expect(result.details.authorization).toBe("configured-no-confirm");
-  });
-
-  it("session allow overrides configured confirmation while prepared runs keep their own authorization", async () => {
-    const configuredConfirmation = createHarness({
-      globalConfig:
-        '{"agentRequestsAllowed":true,"agentRequestsRequireConfirmation":true}',
-    });
-    await expect(
-      confirmPreparation(configuredConfirmation),
-    ).resolves.toMatchObject({ details: { status: "queued" } });
-    expect(configuredConfirmation.ctx.ui.confirm).toHaveBeenCalledOnce();
-
-    const sessionAllow = createHarness({
-      globalConfig:
-        '{"agentRequestsAllowed":true,"agentRequestsRequireConfirmation":true}',
-    });
-    await sessionAllow
-      .command()
-      .handler("agent-driven-allow", sessionAllow.ctx);
-    await confirmPreparation(sessionAllow);
-    expect(sessionAllow.ctx.ui.confirm).not.toHaveBeenCalled();
-
-    const prepared = createHarness({
-      globalConfig:
-        '{"agentRequestsAllowed":true,"agentRequestsRequireConfirmation":true}',
-    });
-    await beginPreparation(prepared);
-    const preparedResult = await confirmPreparation(prepared);
-    expect(prepared.ctx.ui.confirm).not.toHaveBeenCalled();
-    expect(preparedResult.details.authorization).toBe("prepared-no-confirm");
-
-    const configuredDenied = createHarness({
-      hasUI: false,
-      globalConfig:
-        '{"agentRequestsAllowed":true,"agentRequestsRequireConfirmation":true}',
-    });
-    await configuredDenied
-      .command()
-      .handler("agent-driven-deny", configuredDenied.ctx);
-    await expect(confirmPreparation(configuredDenied)).rejects.toThrow(
-      "explicitly denied",
-    );
-    expect(configuredDenied.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(0);
-
-    const oneOff = createHarness({ hasUI: false });
-    await oneOff.command().handler("agent-driven-deny", oneOff.ctx);
-    await beginPreparation(oneOff);
-    await expect(confirmPreparation(oneOff)).resolves.toMatchObject({
-      details: { authorization: "prepared-no-confirm" },
-    });
-  });
 });
 
 describe("session-only no-confirm permission", () => {
-  it("allows requests without a dialog and reports the authorization", async () => {
-    const harness = createHarness();
-    const initialTools = harness.activeTools();
-    const reads = (SettingsManager.create as any).mock.calls.length;
-
-    await harness.command().handler("agent-driven-allow", harness.ctx);
-    const result = await confirmPreparation(harness);
-
-    expect((SettingsManager.create as any).mock.calls).toHaveLength(reads);
-    expect(harness.ctx.ui.confirm).not.toHaveBeenCalled();
-    expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(0);
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)[0].content).toContain(
-      "Explicit live-session no-confirm permission authorized",
-    );
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)[0].content).not.toContain(
-      "Agent-supplied summary emphasis confirmed by the user",
-    );
-    expect(result.content[0].text).toMatch(
-      /live-session no-confirm permission.*without a confirmation dialog/i,
-    );
-    expect(result.details).toMatchObject({
-      status: "queued",
-      authorization: "session-no-confirm",
-    });
-    expect(harness.ctx.ui.setStatus).toHaveBeenCalledWith(
-      "pi-supercompact",
-      "Supercompact: agent-driven-allow 🗜️ ",
-    );
-    expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
-      "Supercompaction is proceeding: live-session no-confirm permission.",
-      "info",
-    );
-    expect(harness.activeTools()).toEqual(initialTools);
-    expect(harness.pi.setActiveTools).not.toHaveBeenCalled();
-  });
-
-  it("works headlessly while retaining validation and workflow gates", async () => {
-    const headless = createHarness({ hasUI: false });
-    await headless.command().handler("agent-driven-allow", headless.ctx);
-    await expect(confirmPreparation(headless)).resolves.toMatchObject({
-      details: { authorization: "session-no-confirm" },
-    });
-    expect(headless.ctx.ui.confirm).not.toHaveBeenCalled();
-
-    const empty = createHarness({ hasUI: false });
-    await empty.command().handler("agent-driven-allow", empty.ctx);
-    await expect(
-      confirmPreparation(empty, { nextAction: "   " }),
-    ).rejects.toThrow("Supply one concrete next action");
-
-    const busy = createHarness({ hasUI: false });
-    await busy.command().handler("agent-driven-allow", busy.ctx);
-    await confirmPreparation(busy);
-    await expect(confirmPreparation(busy)).rejects.toThrow(
-      "already in progress",
-    );
-
-    const unavailable = createHarness({
-      hasUI: false,
-      allowDecisionTool: false,
-    });
-    await unavailable.command().handler("agent-driven-allow", unavailable.ctx);
-    await expect(confirmPreparation(unavailable)).resolves.toMatchObject({
-      details: { status: "queued" },
-    });
-    expect(unavailable.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(1);
-  });
-
   it("keeps allow dialog-free and deny revokes the session permission", async () => {
     const allowed = createHarness();
     await allowed.command().handler("agent-driven-allow", allowed.ctx);
     await allowed.command().handler("agent-driven-allow", allowed.ctx);
-    await confirmPreparation(allowed);
-    expect(allowed.ctx.ui.confirm).not.toHaveBeenCalled();
+    await requestList(allowed);
 
     const deniedNoConfirm = createHarness();
     await deniedNoConfirm
@@ -1315,10 +1061,9 @@ describe("session-only no-confirm permission", () => {
     await deniedNoConfirm
       .command()
       .handler("agent-driven-deny", deniedNoConfirm.ctx);
-    await expect(confirmPreparation(deniedNoConfirm)).rejects.toThrow(
-      "explicitly denied",
+    await expect(requestList(deniedNoConfirm)).rejects.toThrow(
+      "needs the user's permission",
     );
-    expect(deniedNoConfirm.ctx.ui.confirm).not.toHaveBeenCalled();
 
     const deniedAllowed = createHarness();
     await deniedAllowed
@@ -1327,8 +1072,8 @@ describe("session-only no-confirm permission", () => {
     await deniedAllowed
       .command()
       .handler("agent-driven-deny", deniedAllowed.ctx);
-    await expect(confirmPreparation(deniedAllowed)).rejects.toThrow(
-      "explicitly denied",
+    await expect(requestList(deniedAllowed)).rejects.toThrow(
+      "needs the user's permission",
     );
   });
 
@@ -1341,26 +1086,10 @@ describe("session-only no-confirm permission", () => {
       { reason: "reload" },
       noConfirm.ctx,
     );
-    await confirmPreparation(noConfirm);
-    expect(noConfirm.ctx.ui.confirm).not.toHaveBeenCalled();
+    await requestList(noConfirm);
     expect(noConfirm.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
       "Supercompact: agent-driven-allow 🗜️ ",
-    );
-
-    const configuredConfirmation = createHarness({
-      globalConfig:
-        '{"agentRequestsAllowed":true,"agentRequestsRequireConfirmation":true}',
-    });
-    configuredConfirmation.handlers.get("session_start")?.(
-      { reason: "reload" },
-      configuredConfirmation.ctx,
-    );
-    await confirmPreparation(configuredConfirmation);
-    expect(configuredConfirmation.ctx.ui.confirm).toHaveBeenCalledOnce();
-    expect(configuredConfirmation.ctx.ui.setStatus).toHaveBeenLastCalledWith(
-      "pi-supercompact",
-      undefined,
     );
 
     const denied = createHarness({
@@ -1368,8 +1097,8 @@ describe("session-only no-confirm permission", () => {
     });
     await denied.command().handler("agent-driven-deny", denied.ctx);
     denied.handlers.get("session_start")?.({ reason: "reload" }, denied.ctx);
-    await expect(confirmPreparation(denied)).rejects.toThrow(
-      "explicitly denied",
+    await expect(requestList(denied)).rejects.toThrow(
+      "needs the user's permission",
     );
     expect(denied.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
@@ -1381,117 +1110,12 @@ describe("session-only no-confirm permission", () => {
       denied.handlers.get("session_start")?.({ reason }, denied.ctx);
     start("resume");
     start("reload");
-    await confirmPreparation(denied);
+    await requestList(denied);
     expect(denied.pi.appendEntry).not.toHaveBeenCalled();
-  });
-
-  it("prepared run never opens a confirmation dialog", async () => {
-    const headless = createHarness({ hasUI: false });
-    await headless.command().handler("agent-driven-allow", headless.ctx);
-    await beginPreparation(headless, "preserve this context");
-    await confirmPreparation(headless);
-    expect(headless.ctx.ui.confirm).not.toHaveBeenCalled();
-    expect(headless.messages(DECISION_REQUEST_TYPE)).toHaveLength(0);
-    expect(headless.messages(SUMMARY_REQUEST_TYPE)[0].content).toContain(
-      "preserve this context",
-    );
-
-    const sessionAllow = createHarness();
-    await sessionAllow
-      .command()
-      .handler("agent-driven-allow", sessionAllow.ctx);
-    await beginPreparation(sessionAllow);
-    const result = await confirmPreparation(sessionAllow);
-    expect(sessionAllow.ctx.ui.confirm).not.toHaveBeenCalled();
-    expect(result.details.authorization).toBe("prepared-no-confirm");
-  });
-
-  it("keeps schemas stable through no-confirm settlement and denial", async () => {
-    const harness = createHarness();
-    const initialTools = harness.activeTools();
-    await harness.command().handler("agent-driven-allow", harness.ctx);
-    await confirmPreparation(harness);
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(1);
-    harness.handlers.get("message_end")?.(
-      customMessage(harness.messages(SUMMARY_REQUEST_TYPE)[0]),
-      harness.ctx,
-    );
-    await harness.command().handler("agent-driven-deny", harness.ctx);
-    await compactSuccessfully(harness);
-    const restored = harness.messages(CONTEXT_MESSAGE_TYPE)[0];
-    expect(restored.details.preparation.authorization).toBe(
-      "session-no-confirm",
-    );
-    await expect(confirmPreparation(harness)).rejects.toThrow(
-      "explicitly denied",
-    );
-    harness.handlers.get("session_shutdown")?.({}, harness.ctx);
-
-    expect(harness.activeTools()).toEqual(initialTools);
-    expect(harness.pi.setActiveTools).not.toHaveBeenCalled();
   });
 });
 
 describe("one-shot no-confirm permission", () => {
-  it("overlays denial or confirmation permission once, then restores it", async () => {
-    const configuredDenied = createHarness();
-    await configuredDenied
-      .command()
-      .handler("agent-driven-allow-once", configuredDenied.ctx);
-    const configuredDeniedResult = await confirmPreparation(configuredDenied);
-    expect(configuredDeniedResult.details.authorization).toBe(
-      "one-shot-no-confirm",
-    );
-    expect(configuredDenied.ctx.ui.confirm).not.toHaveBeenCalled();
-    expect(configuredDenied.ctx.ui.setStatus).toHaveBeenLastCalledWith(
-      "pi-supercompact",
-      undefined,
-    );
-    await finishQueuedSupercompact(configuredDenied);
-    await expect(confirmPreparation(configuredDenied)).rejects.toThrow(
-      "not authorized",
-    );
-
-    const configuredConfirm = createHarness({
-      globalConfig:
-        '{"agentRequestsAllowed":true,"agentRequestsRequireConfirmation":true}',
-    });
-    await configuredConfirm
-      .command()
-      .handler("agent-driven-allow-once", configuredConfirm.ctx);
-    await confirmPreparation(configuredConfirm);
-    await finishQueuedSupercompact(configuredConfirm);
-    await confirmPreparation(configuredConfirm);
-    expect(configuredConfirm.ctx.ui.confirm).toHaveBeenCalledOnce();
-
-    const explicitlyDenied = createHarness();
-    await explicitlyDenied
-      .command()
-      .handler("agent-driven-deny", explicitlyDenied.ctx);
-    await explicitlyDenied
-      .command()
-      .handler("agent-driven-allow-once", explicitlyDenied.ctx);
-    await confirmPreparation(explicitlyDenied);
-    await finishQueuedSupercompact(explicitlyDenied);
-    await expect(confirmPreparation(explicitlyDenied)).rejects.toThrow(
-      "explicitly denied",
-    );
-
-    const explicitlyAllowed = createHarness();
-    await explicitlyAllowed
-      .command()
-      .handler("agent-driven-allow", explicitlyAllowed.ctx);
-    await explicitlyAllowed
-      .command()
-      .handler("agent-driven-allow-once", explicitlyAllowed.ctx);
-    expect(explicitlyAllowed.ctx.ui.notify).toHaveBeenLastCalledWith(
-      expect.stringContaining("already allowed without a confirmation dialog"),
-      "warning",
-    );
-    await confirmPreparation(explicitlyAllowed);
-    expect(explicitlyAllowed.ctx.ui.confirm).not.toHaveBeenCalled();
-  });
-
   it("warns and does not arm when effective permission already skips confirmation", async () => {
     const configured = createHarness({
       globalConfig: '{"agentRequestsAllowed":true}',
@@ -1500,16 +1124,14 @@ describe("one-shot no-confirm permission", () => {
       .command()
       .handler("agent-driven-allow-once", configured.ctx);
     expect(configured.ctx.ui.notify).toHaveBeenLastCalledWith(
-      expect.stringContaining("already allowed without a confirmation dialog"),
+      expect.stringContaining("already allowed"),
       "warning",
     );
     expect(configured.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
       undefined,
     );
-    await expect(confirmPreparation(configured)).resolves.toMatchObject({
-      details: { authorization: "configured-no-confirm" },
-    });
+    await expect(requestList(configured)).resolves.toBeTruthy();
 
     const liveSession = createHarness();
     await liveSession.command().handler("agent-driven-allow", liveSession.ctx);
@@ -1517,16 +1139,14 @@ describe("one-shot no-confirm permission", () => {
       .command()
       .handler("agent-driven-allow-once", liveSession.ctx);
     expect(liveSession.ctx.ui.notify).toHaveBeenLastCalledWith(
-      expect.stringContaining("already allowed without a confirmation dialog"),
+      expect.stringContaining("already allowed"),
       "warning",
     );
     expect(liveSession.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
       "Supercompact: agent-driven-allow 🗜️ ",
     );
-    await expect(confirmPreparation(liveSession)).resolves.toMatchObject({
-      details: { authorization: "session-no-confirm" },
-    });
+    await expect(requestList(liveSession)).resolves.toBeTruthy();
 
     const overriddenConfig = createHarness({
       globalConfig: '{"agentRequestsAllowed":true}',
@@ -1541,52 +1161,6 @@ describe("one-shot no-confirm permission", () => {
       "pi-supercompact",
       "Supercompact: agent-driven-allow-once 🗜️ ",
     );
-  });
-
-  it("keeps the grant armed through validation, availability, and queue failures", async () => {
-    const invalid = createHarness();
-    await invalid.command().handler("agent-driven-allow-once", invalid.ctx);
-    await expect(
-      confirmPreparation(invalid, { nextAction: "   " }),
-    ).rejects.toThrow("Supply one concrete next action");
-    expect(invalid.ctx.ui.setStatus).toHaveBeenLastCalledWith(
-      "pi-supercompact",
-      "Supercompact: agent-driven-allow-once 🗜️ ",
-    );
-    await expect(confirmPreparation(invalid)).resolves.toMatchObject({
-      details: { authorization: "one-shot-no-confirm" },
-    });
-
-    const unavailable = createHarness({ allowDecisionTool: false });
-    await unavailable
-      .command()
-      .handler("agent-driven-allow-once", unavailable.ctx);
-    await expect(confirmPreparation(unavailable)).resolves.toMatchObject({
-      details: { status: "queued" },
-    });
-    expect(unavailable.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(1);
-    expect(unavailable.ctx.ui.setStatus).toHaveBeenLastCalledWith(
-      "pi-supercompact",
-      undefined,
-    );
-
-    const queueFailure = createHarness();
-    await queueFailure
-      .command()
-      .handler("agent-driven-allow-once", queueFailure.ctx);
-    queueFailure.pi.sendMessage.mockImplementationOnce(() => {
-      throw new Error("one-shot queue failed");
-    });
-    await expect(confirmPreparation(queueFailure)).rejects.toThrow(
-      "one-shot queue failed",
-    );
-    expect(queueFailure.ctx.ui.setStatus).toHaveBeenLastCalledWith(
-      "pi-supercompact",
-      "Supercompact: agent-driven-allow-once 🗜️ ",
-    );
-    await expect(confirmPreparation(queueFailure)).resolves.toMatchObject({
-      details: { authorization: "one-shot-no-confirm" },
-    });
   });
 
   it("does not arm while another workflow is active", async () => {
@@ -1608,43 +1182,37 @@ describe("one-shot no-confirm permission", () => {
       "Pending one-shot agent-driven permission was canceled.",
       "info",
     );
-    await expect(confirmPreparation(aborted)).rejects.toThrow(
+    await expect(requestList(aborted)).rejects.toThrow(
       /\/supercompact (run|agent-driven-allow(?:-once)?)/,
     );
 
     const denied = createHarness();
     await denied.command().handler("agent-driven-allow-once", denied.ctx);
     await denied.command().handler("agent-driven-deny", denied.ctx);
-    await expect(confirmPreparation(denied)).rejects.toThrow(
-      "explicitly denied",
+    await expect(requestList(denied)).rejects.toThrow(
+      "needs the user's permission",
     );
 
     const run = createHarness();
     await run.command().handler("agent-driven-allow-once", run.ctx);
-    await beginPreparation(run);
-    const runResult = await confirmPreparation(run);
-    expect(run.ctx.ui.confirm).not.toHaveBeenCalled();
-    expect(runResult.details.authorization).toBe("prepared-no-confirm");
+    await startRun(run);
+    await run.command().handler("abort", run.ctx);
+    await expect(requestList(run)).rejects.toThrow(
+      "needs the user's permission",
+    );
 
     const force = createHarness();
     await force.command().handler("agent-driven-allow-once", force.ctx);
     await force.command().handler("force", force.ctx);
-    expect(force.messages(DECISION_REQUEST_TYPE)[0].content).not.toContain(
-      "one-shot no-confirm permission",
+    await force.command().handler("abort", force.ctx);
+    await expect(requestList(force)).rejects.toThrow(
+      "needs the user's permission",
     );
 
     const allowed = createHarness();
     await allowed.command().handler("agent-driven-allow-once", allowed.ctx);
     await allowed.command().handler("agent-driven-allow", allowed.ctx);
-    await confirmPreparation(allowed);
-    expect(allowed.ctx.ui.confirm).not.toHaveBeenCalled();
-
-    const noConfirm = createHarness();
-    await noConfirm.command().handler("agent-driven-allow-once", noConfirm.ctx);
-    await noConfirm.command().handler("agent-driven-allow", noConfirm.ctx);
-    await expect(confirmPreparation(noConfirm)).resolves.toMatchObject({
-      details: { authorization: "session-no-confirm" },
-    });
+    await requestList(allowed);
   });
 
   it("lifecycle replacement clears rather than persists an unused grant", async () => {
@@ -1661,390 +1229,10 @@ describe("one-shot no-confirm permission", () => {
         "Pending one-shot agent-driven permission was canceled.",
         "info",
       );
-      await expect(confirmPreparation(harness)).rejects.toThrow(
-        "not authorized",
+      await expect(requestList(harness)).rejects.toThrow(
+        "needs the user's permission",
       );
     }
-  });
-
-  it("works headlessly with stable schemas and preserves authorization metadata", async () => {
-    const harness = createHarness({ hasUI: false });
-    const initialTools = harness.activeTools();
-    await harness.command().handler("agent-driven-allow-once", harness.ctx);
-    const result = await confirmPreparation(harness, {
-      extraContext: "retain the one-shot boundary",
-    });
-
-    expect(result).toMatchObject({
-      details: { authorization: "one-shot-no-confirm", status: "queued" },
-    });
-    expect(harness.ctx.ui.confirm).not.toHaveBeenCalled();
-    expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(0);
-    const summary = harness.messages(SUMMARY_REQUEST_TYPE)[0];
-    expect(summary.content).toContain(
-      "One-shot no-confirm permission authorized",
-    );
-    expect(summary.content).toContain(
-      "One-shot no-confirm permission authorized:",
-    );
-    harness.handlers.get("message_end")?.(customMessage(summary), harness.ctx);
-    await compactSuccessfully(harness);
-    const restored = harness.messages(CONTEXT_MESSAGE_TYPE)[0];
-    expect(restored.details.preparation.authorization).toBe(
-      "one-shot-no-confirm",
-    );
-    expect(harness.activeTools()).toEqual(initialTools);
-    expect(harness.pi.setActiveTools).not.toHaveBeenCalled();
-  });
-});
-
-describe("preparation", () => {
-  it("18. run creates one grant and sends focused idle steering", async () => {
-    const harness = createHarness();
-    const message = await beginPreparation(harness);
-    expect(message.content).toContain("Prepare the active work for compaction");
-    expect(harness.messageCalls(PREPARATION_REQUEST_TYPE)[0][1]).toEqual({
-      triggerTurn: true,
-      deliverAs: "steer",
-    });
-    expect(harness.activeTools()).toContain(AGENT_TOOL_NAME);
-    expect(harness.ctx.ui.setStatus).toHaveBeenLastCalledWith(
-      "pi-supercompact",
-      "Supercompact: Preparing... 🗜️ ",
-    );
-  });
-
-  it("19. run while busy queues steering without a redundant turn", async () => {
-    const harness = createHarness({ idle: false });
-    await beginPreparation(harness);
-    expect(harness.messageCalls(PREPARATION_REQUEST_TYPE)[0][1]).toEqual({
-      deliverAs: "steer",
-    });
-  });
-
-  it("automatic preparation identifies its threshold trigger", () => {
-    const prompt = buildPreparationPrompt("", true);
-    expect(prompt).toContain("(not user-requested)");
-    expect(prompt).not.toContain(
-      "The user supplied no extra preparation context.",
-    );
-  });
-
-  it("20. run extra context appears once in the preparation prompt", async () => {
-    const prompt = buildPreparationPrompt("unique-context-marker");
-    expect(prompt.match(/unique-context-marker/g)).toHaveLength(1);
-    const harness = createHarness();
-    const message = await beginPreparation(harness, "unique-context-marker");
-    expect(message.content.match(/unique-context-marker/g)).toHaveLength(1);
-  });
-
-  it.each(["stop", "continue"] as const)(
-    "enforces run --%s through the preparation tool",
-    async (continuation) => {
-      const harness = createHarness();
-      await beginPreparation(harness, "", continuation);
-      await expect(
-        confirmPreparation(harness, {
-          continuation: continuation === "stop" ? "continue" : "stop",
-        }),
-      ).rejects.toThrow(`explicit --${continuation} flag`);
-      await expect(
-        confirmPreparation(harness, { continuation }),
-      ).resolves.toMatchObject({ details: { status: "queued" } });
-    },
-  );
-
-  it("does not let force replace flagged preparation without abort", async () => {
-    const harness = createHarness();
-    await beginPreparation(harness, "", "stop");
-    await harness.command().handler("force", harness.ctx);
-    expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(0);
-    expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-      expect.stringContaining("flagged preparation is active"),
-      "warning",
-    );
-  });
-
-  it("clears a run flag after the workflow completes", async () => {
-    const harness = createHarness();
-    await beginPreparedSummary(harness, {
-      params: { continuation: "stop" },
-      continuationOverride: "stop",
-    });
-    await compactSuccessfully(harness, "stop");
-
-    await beginPreparation(harness);
-    expect(
-      harness.messages(PREPARATION_REQUEST_TYPE).at(-1).content,
-    ).not.toContain("explicitly selected --stop");
-  });
-
-  it("clears a run flag when aborted", async () => {
-    const harness = createHarness();
-    await beginPreparation(harness, "", "continue");
-    await harness.command().handler("abort", harness.ctx);
-
-    await beginPreparation(harness);
-    expect(
-      harness.messages(PREPARATION_REQUEST_TYPE).at(-1).content,
-    ).not.toContain("explicitly selected --continue");
-  });
-
-  it("21. a second run is rejected while preparation is pending", async () => {
-    const harness = createHarness();
-    await beginPreparation(harness);
-    await harness.command().handler("run replacement", harness.ctx);
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(1);
-    expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-      expect.stringContaining("already active"),
-      "warning",
-    );
-  });
-
-  it("22. preparation persists while the agent asks a question and waits", async () => {
-    const harness = createHarness();
-    await beginPreparation(harness);
-    harness.handlers.get("message_end")?.(
-      assistantMessage("I need an answer first."),
-      harness.ctx,
-    );
-    harness.handlers.get("agent_settled")?.({}, harness.ctx);
-    expect(harness.activeTools()).toContain(AGENT_TOOL_NAME);
-    await confirmPreparation(harness);
-    expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(0);
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(1);
-  });
-
-  it("23. deny cancels an unused preparation grant without changing schemas", async () => {
-    const harness = createHarness();
-    const initialTools = harness.activeTools();
-    await beginPreparation(harness);
-    await harness.command().handler("agent-driven-deny", harness.ctx);
-    expect(harness.activeTools()).toEqual(initialTools);
-    expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
-      "Pending pre-compaction preparation was canceled.",
-      "info",
-    );
-    await expect(confirmPreparation(harness)).rejects.toThrow(
-      "explicitly denied",
-    );
-  });
-
-  it("24. session lifecycle clears preparation and confirmation state", async () => {
-    const harness = createConfirmationHarness();
-    harness.ctx.ui.confirm.mockImplementationOnce(
-      (_title: string, _message: string, options: { signal: AbortSignal }) =>
-        new Promise<boolean>((_resolve, reject) =>
-          options.signal.addEventListener(
-            "abort",
-            () => reject(new Error("session replaced")),
-            { once: true },
-          ),
-        ),
-    );
-    const pending = confirmPreparation(harness);
-    harness.handlers.get("session_start")?.({ reason: "reload" }, harness.ctx);
-    expect((await pending).details.status).toBe("revoked");
-    expect(harness.activeTools()).toContain(AGENT_TOOL_NAME);
-
-    const shutdown = createHarness();
-    await beginPreparation(shutdown);
-    shutdown.handlers.get("session_shutdown")?.({}, shutdown.ctx);
-    expect(shutdown.activeTools()).toContain(AGENT_TOOL_NAME);
-    expect(shutdown.ctx.ui.notify).toHaveBeenCalledWith(
-      "Pending pre-compaction preparation was canceled.",
-      "info",
-    );
-  });
-
-  it("25. stale preparation controls are removed without substantive messages", async () => {
-    const harness = createHarness();
-    const active = await beginPreparation(harness);
-    const activeContext = customMessage(active).message;
-    const stale = {
-      ...activeContext,
-      details: { preparationId: "stale" },
-    };
-    const substantive = assistantMessage(
-      "Keep completed preparation work",
-    ).message;
-    const filtered = harness.handlers.get("context")?.(
-      {
-        type: "context",
-        messages: [stale, substantive, activeContext],
-      },
-      harness.ctx,
-    );
-    expect(filtered.messages).toEqual([substantive, activeContext]);
-  });
-
-  it("keeps the preparation prompt in place until the request finishes", async () => {
-    const harness = createHarness();
-    const prompt = customMessage(await beginPreparation(harness)).message;
-    const work = assistantMessage("Preparation work").message;
-    const filter = () =>
-      harness.handlers.get("context")?.(
-        { type: "context", messages: [prompt, work] },
-        harness.ctx,
-      );
-
-    await confirmPreparation(harness);
-    // No change, so the summary request reuses the cached history.
-    expect(filter()).toBeUndefined();
-
-    await harness.command().handler("abort", harness.ctx);
-    expect(filter().messages).toEqual([work]);
-  });
-});
-
-describe("final confirmation", () => {
-  it("26. agent calls are rejected while denied without a grant", async () => {
-    const harness = createHarness();
-    await expect(confirmPreparation(harness)).rejects.toThrow("not authorized");
-  });
-
-  it("27. confirmation shows continuation, next action, and agent context", async () => {
-    const harness = createConfirmationHarness();
-    await confirmPreparation(harness, {
-      continuation: "stop",
-      nextAction: "Wait for the user.",
-      extraContext: "summary detail",
-    });
-    expect(harness.ctx.ui.confirm).toHaveBeenCalledWith(
-      "Confirm agent-driven supercompaction",
-      [
-        "Post-compaction behavior: stop and wait",
-        "Next action: Wait for the user.",
-        "Additional summary context: summary detail",
-        "Confirming will begin the canonical super-summary and native compaction immediately.",
-      ].join("\n\n"),
-      { signal: expect.any(AbortSignal) },
-    );
-  });
-
-  it("27a. confirmation truncates agent values while keeping them complete in the summary", async () => {
-    const nextAction =
-      "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
-    const extraContext =
-      "red orange yellow green blue indigo violet black white gray silver gold";
-    const harness = createConfirmationHarness();
-    await confirmPreparation(harness, { nextAction, extraContext });
-
-    const dialog = harness.ctx.ui.confirm.mock.calls[0][1];
-    expect(dialog).toContain(
-      "Next action: alpha beta gamma delta epsilon zeta eta theta iota kappa…",
-    );
-    expect(dialog).toContain(
-      "Additional summary context: red orange yellow green blue indigo violet black white gray…",
-    );
-    expect(dialog.split("\n\n")).toHaveLength(4);
-    expect(dialog).not.toContain("\n\n\n");
-
-    const summaryPrompt = harness.messages(SUMMARY_REQUEST_TYPE)[0].content;
-    expect(summaryPrompt).toContain(nextAction);
-    expect(summaryPrompt).toContain(extraContext);
-  });
-
-  it("28. confirmation acceptance starts exactly one summary", async () => {
-    const harness = createConfirmationHarness();
-    await confirmPreparation(harness);
-    expect(harness.ctx.ui.confirm).toHaveBeenCalledOnce();
-    expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(0);
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(1);
-  });
-
-  it("prepared requests use their recorded continuation without a second decision turn", async () => {
-    const harness = createHarness();
-    await beginPreparation(harness);
-    await confirmPreparation(harness, {
-      continuation: "stop",
-      nextAction: "Wait for the user.",
-    });
-
-    expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(0);
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(1);
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)[0].content).toContain(
-      "already recorded as stop",
-    );
-  });
-
-  it("29. confirmation decline starts no summary or compaction", async () => {
-    const harness = createConfirmationHarness({ confirmed: false });
-    const result = await confirmPreparation(harness);
-    expect(result.details.status).toBe("declined");
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(0);
-    expect(harness.ctx.compact).not.toHaveBeenCalled();
-  });
-
-  it("30. decline keeps configured permission and schemas stable", async () => {
-    const harness = createConfirmationHarness();
-    const initialTools = harness.activeTools();
-    harness.ctx.ui.confirm.mockResolvedValueOnce(false);
-    await confirmPreparation(harness);
-    expect(harness.activeTools()).toEqual(initialTools);
-    const retry = await confirmPreparation(harness);
-    expect(retry.details.status).toBe("queued");
-  });
-
-  it("31. decline under configured confirmation retains policy and directs waiting", async () => {
-    const harness = createConfirmationHarness({ confirmed: false });
-    const result = await confirmPreparation(harness);
-    expect(harness.activeTools()).toContain(AGENT_TOOL_NAME);
-    expect(result.content[0].text).toContain("Do not retry automatically");
-  });
-
-  it("32. confirmation fails closed without UI", async () => {
-    const harness = createConfirmationHarness({ hasUI: false });
-    await expect(confirmPreparation(harness)).rejects.toThrow(
-      /requires TUI or RPC confirmation.*\/supercompact force explicitly/,
-    );
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(0);
-  });
-
-  it("33. concurrent calls cannot open multiple dialogs or workflows", async () => {
-    const harness = createConfirmationHarness();
-    const confirmation = deferred<boolean>();
-    harness.ctx.ui.confirm.mockReturnValueOnce(confirmation.promise);
-    const first = confirmPreparation(harness);
-    expect(harness.ctx.ui.setStatus).toHaveBeenLastCalledWith(
-      "pi-supercompact",
-      "Supercompact: Awaiting confirmation 🗜️ ",
-    );
-    await expect(confirmPreparation(harness)).rejects.toThrow(
-      "already awaiting the user's response",
-    );
-    expect(harness.ctx.ui.confirm).toHaveBeenCalledOnce();
-    confirmation.resolve(false);
-    await first;
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(0);
-  });
-
-  it("34. a tool call during summary or compaction is rejected", async () => {
-    const harness = createHarness();
-    await beginPreparedSummary(harness);
-    await expect(confirmPreparation(harness)).rejects.toThrow(
-      "already in progress",
-    );
-  });
-
-  it("35. user-confirmed stop rejects and corrects internal continue", async () => {
-    const harness = createHarness();
-    await beginPreparation(harness);
-    await confirmPreparation(harness, {
-      continuation: "stop",
-      nextAction: "Wait for the user.",
-    });
-    const summary = harness.messages(SUMMARY_REQUEST_TYPE)[0];
-    expect(summary.content).toContain("already recorded as stop");
-    harness.handlers.get("message_end")?.(customMessage(summary), harness.ctx);
-    await recordSummaryDecision(harness, "stop");
-  });
-
-  it("36. authorized continue may conservatively downgrade to stop", async () => {
-    const harness = createHarness();
-    const request = await beginPreparedSummary(harness);
-    expect(request.content).toContain("already recorded as continue");
-    await recordSummaryDecision(harness, "stop");
   });
 });
 
@@ -2052,8 +1240,7 @@ describe("force path", () => {
   it("37. force starts the decision phase without preparation or confirmation", async () => {
     const harness = createHarness();
     await harness.command().handler("force", harness.ctx);
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(0);
-    expect(harness.ctx.ui.confirm).not.toHaveBeenCalled();
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(0);
     expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(1);
   });
 
@@ -2124,26 +1311,6 @@ describe("force path", () => {
     expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(1);
   });
 
-  it("39. force rejects during confirmation and another workflow", async () => {
-    const confirmationHarness = createConfirmationHarness();
-    const confirmation = deferred<boolean>();
-    confirmationHarness.ctx.ui.confirm.mockReturnValueOnce(
-      confirmation.promise,
-    );
-    const pending = confirmPreparation(confirmationHarness);
-    await confirmationHarness
-      .command()
-      .handler("force", confirmationHarness.ctx);
-    expect(confirmationHarness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(0);
-    confirmation.resolve(false);
-    await pending;
-
-    const active = createHarness();
-    await active.command().handler("force", active.ctx);
-    await active.command().handler("force", active.ctx);
-    expect(active.messages(DECISION_REQUEST_TYPE)).toHaveLength(1);
-  });
-
   it("40. force retains busy steering and extra-context behavior", async () => {
     const harness = createHarness({ idle: false });
     await harness.command().handler("force preserve this", harness.ctx);
@@ -2173,9 +1340,7 @@ describe("abort command", () => {
 
   it("supports abort from the command menu", async () => {
     const harness = createHarness();
-    harness.ctx.ui.select.mockResolvedValue(
-      "Abort active pre-native supercompaction",
-    );
+    harness.ctx.ui.select.mockResolvedValue("Abort the active supercompaction");
 
     await harness.command().handler("", harness.ctx);
 
@@ -2183,40 +1348,6 @@ describe("abort command", () => {
       "No supercompaction is active.",
       "error",
     );
-  });
-
-  it("cancels active preparation and preserves permission and schemas", async () => {
-    const harness = createHarness({ idle: false });
-    const initialTools = harness.activeTools();
-    await harness.command().handler("agent-driven-allow", harness.ctx);
-    await beginPreparation(harness);
-
-    await harness.command().handler("abort", harness.ctx);
-
-    expect(harness.ctx.abort).toHaveBeenCalledOnce();
-    expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
-      "Supercompaction was aborted before native compaction began.",
-      "info",
-    );
-    expect(harness.activeTools()).toEqual(initialTools);
-    await confirmPreparation(harness);
-    expect(harness.ctx.ui.confirm).not.toHaveBeenCalled();
-  });
-
-  it("cancels an open confirmation without starting summary", async () => {
-    const harness = createConfirmationHarness();
-    const confirmation = deferred<boolean>();
-    harness.ctx.ui.confirm.mockReturnValueOnce(confirmation.promise);
-    const pending = confirmPreparation(harness);
-
-    await harness.command().handler("abort", harness.ctx);
-    confirmation.resolve(true);
-
-    await expect(pending).resolves.toMatchObject({
-      details: { status: "aborted" },
-    });
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(0);
-    expect(harness.ctx.compact).not.toHaveBeenCalled();
   });
 
   it("cancels queued and active canonical-summary work", async () => {
@@ -2277,7 +1408,7 @@ describe("workflow and caching-sensitive state", () => {
   it("41. both schemas stay active through summary validation", async () => {
     const harness = createHarness();
     const initialTools = harness.activeTools();
-    await beginPreparedSummary(harness);
+    await beginForceSummary(harness);
     await recordSummaryDecision(harness, "stop");
     expect(harness.activeTools()).toEqual(initialTools);
   });
@@ -2285,7 +1416,7 @@ describe("workflow and caching-sensitive state", () => {
   it("42. successful compaction keeps the active tool vector stable", async () => {
     const harness = createHarness();
     const initialTools = harness.activeTools();
-    await beginPreparedSummary(harness);
+    await beginForceSummary(harness);
     await compactSuccessfully(harness);
     expect(harness.activeTools()).toEqual(initialTools);
   });
@@ -2293,7 +1424,7 @@ describe("workflow and caching-sensitive state", () => {
   it("43. workflow failure keeps the active tool vector stable", async () => {
     const harness = createHarness();
     const initialTools = harness.activeTools();
-    await beginPreparedSummary(harness);
+    await beginForceSummary(harness);
     await recordSummaryDecision(harness, "stop");
     harness.handlers.get("agent_settled")?.({}, harness.ctx);
     harness.ctx.compact.mock.calls[0][0].onError(new Error("provider failed"));
@@ -2303,34 +1434,23 @@ describe("workflow and caching-sensitive state", () => {
   it("44. session allow remains active after workflow success and failure", async () => {
     const success = createHarness();
     await success.command().handler("agent-driven-allow", success.ctx);
-    await beginPreparedSummary(success);
+    await beginForceSummary(success);
     await compactSuccessfully(success);
     expect(success.activeTools()).toContain(AGENT_TOOL_NAME);
 
     const failure = createHarness();
     await failure.command().handler("agent-driven-allow", failure.ctx);
-    await beginPreparedSummary(failure);
+    await beginForceSummary(failure);
     await recordSummaryDecision(failure, "stop");
     failure.handlers.get("agent_settled")?.({}, failure.ctx);
     failure.ctx.compact.mock.calls[0][0].onError(new Error("failed"));
     expect(failure.activeTools()).toContain(AGENT_TOOL_NAME);
   });
 
-  it("45. deny during preparation revokes access without changing schemas", async () => {
-    const harness = createHarness();
-    const initialTools = harness.activeTools();
-    await beginPreparation(harness);
-    await harness.command().handler("agent-driven-deny", harness.ctx);
-    expect(harness.activeTools()).toEqual(initialTools);
-    await expect(confirmPreparation(harness)).rejects.toThrow(
-      "explicitly denied",
-    );
-  });
-
   it("46. deny during active summary revokes future access without corruption", async () => {
     const harness = createHarness();
     const initialTools = harness.activeTools();
-    await beginPreparedSummary(harness);
+    await beginForceSummary(harness);
     await harness.command().handler("agent-driven-deny", harness.ctx);
     expect(harness.activeTools()).toEqual(initialTools);
     await recordSummaryDecision(harness, "stop");
@@ -2342,7 +1462,7 @@ describe("workflow and caching-sensitive state", () => {
     const harness = createHarness();
     const initialTools = harness.activeTools();
     await harness.command().handler("agent-driven-allow", harness.ctx);
-    await beginPreparedSummary(harness);
+    await beginForceSummary(harness);
     await recordSummaryDecision(harness, "stop");
     expect(harness.activeTools()).toEqual(initialTools);
   });
@@ -2411,29 +1531,18 @@ function restoredContext(
 }
 
 describe("preserved workflow regressions", () => {
-  it("cleans up synchronous preparation and summary queue failures", async () => {
-    const preparation = createHarness();
-    preparation.pi.sendMessage.mockImplementationOnce(() => {
+  it("cleans up when the agent cannot be asked", async () => {
+    const harness = createHarness();
+    harness.pi.sendMessage.mockImplementationOnce(() => {
       throw new Error("queue failed");
     });
-    const preparationTools = preparation.activeTools();
-    await preparation.command().handler("run", preparation.ctx);
-    expect(preparation.activeTools()).toEqual(preparationTools);
-    expect(preparation.ctx.ui.notify).toHaveBeenLastCalledWith(
-      "Supercompact preparation failed: queue failed. No automatic retry will occur.",
+    await harness.command().handler("run", harness.ctx);
+    expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
+      "The agent could not be asked: queue failed",
       "error",
     );
-
-    const summary = createHarness();
-    await beginPreparation(summary);
-    summary.pi.sendMessage.mockImplementationOnce(() => {
-      throw new Error("summary queue failed");
-    });
-    const summaryTools = summary.activeTools();
-    await expect(confirmPreparation(summary)).rejects.toThrow(
-      "summary queue failed. No automatic retry will occur",
-    );
-    expect(summary.activeTools()).toEqual(summaryTools);
+    await harness.command().handler("run", harness.ctx);
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(2);
   });
 
   it("cleans up a synchronous native compaction failure", async () => {
@@ -2455,7 +1564,7 @@ describe("preserved workflow regressions", () => {
   it("force fails before starting when the internal decision tool is excluded", async () => {
     const run = createHarness({ allowDecisionTool: false });
     await run.command().handler("run", run.ctx);
-    expect(run.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(1);
+    expect(run.messages(RUN_REQUEST_TYPE)).toHaveLength(1);
 
     const force = createHarness({ allowDecisionTool: false });
     await force.command().handler("force", force.ctx);
@@ -2466,12 +1575,12 @@ describe("preserved workflow regressions", () => {
     );
   });
 
-  it("fails before run when the public tool is excluded", async () => {
+  it("fails before run when the section tool is excluded", async () => {
     const harness = createHarness({ allowAgentTool: false });
     await harness.command().handler("run", harness.ctx);
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(0);
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(0);
     expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-      expect.stringContaining("public request tool"),
+      expect.stringContaining("the section tool"),
       "error",
     );
   });
@@ -2571,8 +1680,8 @@ describe("preserved workflow regressions", () => {
     );
 
     const prepared = createHarness();
-    await beginPreparation(prepared);
-    await confirmPreparation(prepared);
+    await startRun(prepared);
+    await requestList(prepared);
     expect(prepared.ctx.ui.notify).not.toHaveBeenCalledWith(
       "Creating super-summary...",
       "info",
@@ -2911,25 +2020,6 @@ describe("preserved workflow regressions", () => {
     },
   );
 
-  it("cancels a preparation workflow after an aborted assistant turn", async () => {
-    const harness = createHarness();
-    await beginPreparation(harness);
-
-    harness.handlers.get("message_end")?.(
-      assistantMessage("", [], "aborted"),
-      harness.ctx,
-    );
-    harness.handlers.get("agent_settled")?.({}, harness.ctx);
-
-    expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
-      "Supercompaction was aborted before native compaction began.",
-      "warning",
-    );
-    await expect(confirmPreparation(harness)).rejects.toThrow(
-      /\/supercompact (run|agent-driven-allow(?:-once)?)/,
-    );
-  });
-
   it("keeps requesting an omitted Markdown handoff without failing the workflow", async () => {
     const harness = createHarness();
     await beginForceSummary(harness);
@@ -3043,41 +2133,6 @@ describe("preserved workflow regressions", () => {
     );
     expect(filtered.messages).toEqual([unrelated]);
   });
-
-  it("cancels confirmation errors and keeps schemas stable", async () => {
-    const harness = createConfirmationHarness();
-    harness.ctx.ui.confirm.mockRejectedValueOnce(new Error("dialog closed"));
-    const result = await confirmPreparation(harness);
-    expect(result.details.status).toBe("canceled");
-    expect(result.content[0].text).toContain("Do not retry automatically");
-    expect(harness.activeTools()).toContain(AGENT_TOOL_NAME);
-  });
-
-  it("deny revokes authorization while confirmation is open", async () => {
-    const harness = createConfirmationHarness();
-    const initialTools = harness.activeTools();
-    const confirmation = deferred<boolean>();
-    harness.ctx.ui.confirm.mockReturnValueOnce(confirmation.promise);
-    const pending = confirmPreparation(harness);
-    await harness.command().handler("agent-driven-deny", harness.ctx);
-    confirmation.resolve(true);
-    const result = await pending;
-    expect(result.details.status).toBe("revoked");
-    expect(result.content[0].text).toContain(
-      "wait for the user to reauthorize",
-    );
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(0);
-    expect(harness.activeTools()).toEqual(initialTools);
-  });
-
-  it("rejects an empty exact next action", async () => {
-    const harness = createHarness();
-    await beginPreparation(harness);
-    await expect(
-      confirmPreparation(harness, { nextAction: "   " }),
-    ).rejects.toThrow("Supply one concrete next action");
-    expect(harness.ctx.ui.confirm).not.toHaveBeenCalled();
-  });
 });
 
 describe("durable continuation outcome", () => {
@@ -3126,121 +2181,8 @@ describe("durable continuation outcome", () => {
 });
 
 describe("summary helper contracts", () => {
-  it("preserves preparation intent and exact continuation guidance", () => {
-    const prompt = buildSummaryPrompt(
-      "",
-      {
-        expectedContinuation: "continue",
-        nextAction: "Implement the next stage.",
-        runExtraContext: "preserve constraints",
-        agentExtraContext: "include verification",
-      },
-      "continue",
-    );
-    expect(prompt).toContain("Expected continuation: continue");
-    expect(prompt).toContain("Exact next action: Implement the next stage.");
-    expect(prompt).toContain("Keep this next action in the handoff.");
-    expect(prompt).toContain("preserve constraints");
-    expect(prompt).toContain("include verification");
-    expect(prompt).toContain("already recorded as continue");
-    expect(prompt).not.toContain(DECISION_TOOL_NAME);
-    expect(prompt).toContain("Markdown handoff");
-    expect(prompt).toContain("no wrapper");
-
-    const decisionPrompt = buildDecisionPrompt({
-      expectedContinuation: "continue",
-      nextAction: "Implement the next stage.",
-    });
-    expect(decisionPrompt).toContain(DECISION_TOOL_NAME);
-    expect(decisionPrompt).toContain("Decision-only turn");
-
-    const restored = buildContinuationMessage({
-      action: "stop",
-      summary: "Canonical summary",
-      preparation: {
-        expectedContinuation: "continue",
-        nextAction: "Implement the next stage.",
-      },
-    });
-    expect(restored).toContain("Do not auto-continue");
-    expect(restored).toContain("downgraded to stop");
-  });
-
-  it("normalizes agent confirmation previews and truncates only after ten words", () => {
-    expect(
-      previewConfirmationValue(
-        "  one\ttwo three\nfour five six seven eight nine ten  ",
-      ),
-    ).toBe("one two three four five six seven eight nine ten");
-    expect(
-      previewConfirmationValue(
-        "one two three four five six seven eight nine ten eleven",
-      ),
-    ).toBe("one two three four five six seven eight nine ten…");
-    expect(
-      buildConfirmationText({
-        expectedContinuation: "continue",
-        nextAction: "Wait for the user.",
-      }).split("\n\n"),
-    ).toEqual([
-      "Post-compaction behavior: continue authorized work",
-      "Next action: Wait for the user.",
-      "Confirming will begin the canonical super-summary and native compaction immediately.",
-    ]);
-  });
-
-  it("restores every full preparation value after run authorization", async () => {
-    const runExtraContext =
-      "one two three four five six seven eight nine ten eleven twelve";
-    const nextAction =
-      "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
-    const agentExtraContext =
-      "red orange yellow green blue indigo violet black white gray silver gold";
-    const harness = createHarness();
-    await beginPreparedSummary(harness, {
-      runContext: runExtraContext,
-      params: { nextAction, extraContext: agentExtraContext },
-    });
-    await recordSummaryDecision(harness, "continue");
-    harness.handlers.get("agent_settled")?.({}, harness.ctx);
-    harness.ctx.compact.mock.calls[0][0].onComplete({});
-
-    const restoredMessage = harness.messages(CONTEXT_MESSAGE_TYPE)[0];
-    expect(restoredMessage.details.preparation).toEqual({
-      authorization: "prepared-no-confirm",
-      expectedContinuation: "continue",
-      nextAction,
-      compactNext: "After the release.",
-      runExtraContext,
-      agentExtraContext,
-    });
-    expect(restoredMessage.content).toContain(nextAction);
-    expect(restoredMessage.content).toContain(runExtraContext);
-    expect(restoredMessage.content).toContain(agentExtraContext);
-    expect(restoredMessage.content).toContain(
-      "Your plan for the next compaction: After the release.",
-    );
-  });
-
-  it("refuses a full compaction without a plan for the next one", async () => {
-    const harness = createHarness();
-    await beginPreparation(harness);
-    await expect(
-      confirmPreparation(harness, { compactNext: " " }),
-    ).rejects.toThrow("compactNext");
-    await expect(confirmPreparation(harness)).resolves.toBeDefined();
-  });
-
-  it("reminds the agent of its last plan only if there is one", () => {
-    expect(
-      buildPreparationPrompt("", false, undefined, "After the release."),
-    ).toContain('you planned to compact next: "After the release."');
-    expect(buildPreparationPrompt("")).not.toContain("Last time");
-  });
-
   it("keeps permanent prompts and tool descriptions evergreen", () => {
     const harness = createHarness();
-    const preparation = buildPreparationPrompt("context");
     const summary = buildSummaryPrompt("context");
     const continuation = buildContinuationMessage({
       action: "continue",
@@ -3250,18 +2192,12 @@ describe("summary helper contracts", () => {
       .registeredTools()
       .map((tool) => tool.description)
       .join("\n");
-    const permanentText = [
-      preparation,
-      summary,
-      continuation,
-      descriptions,
-    ].join("\n");
+    const permanentText = [summary, continuation, descriptions].join("\n");
 
     expect(permanentText).not.toMatch(
       /n-skill|private workflow|personal workflow/i,
     );
     expect(permanentText).not.toMatch(/migration|formerly|superseded/i);
-    expect(descriptions).toContain("Availability is not authorization");
     expect(descriptions).toContain("call only when requested");
   });
 });
@@ -3270,14 +2206,13 @@ describe("stable-schema runtime gates", () => {
   it("registers each tool once and never changes active tools", async () => {
     const harness = createHarness();
     const initialTools = harness.activeTools();
-    expect(harness.pi.registerTool).toHaveBeenCalledTimes(3);
+    expect(harness.pi.registerTool).toHaveBeenCalledTimes(2);
     expect(harness.registeredTools().map((tool) => tool.name)).toEqual([
       DECISION_TOOL_NAME,
-      SECTION_TOOL_NAME,
       AGENT_TOOL_NAME,
     ]);
 
-    await beginPreparation(harness);
+    await startRun(harness);
     await harness.command().handler("agent-driven-deny", harness.ctx);
     await harness.command().handler("agent-driven-allow", harness.ctx);
     harness.handlers.get("session_start")?.({ reason: "reload" }, harness.ctx);
@@ -3321,21 +2256,6 @@ describe("stable-schema runtime gates", () => {
       "decision-only response",
     );
   });
-
-  it("does not require the internal decision tool for prepared confirmation", async () => {
-    const harness = createConfirmationHarness();
-    const confirmation = deferred<boolean>();
-    harness.ctx.ui.confirm.mockReturnValueOnce(confirmation.promise);
-    const pending = confirmPreparation(harness);
-    harness.excludeTool(DECISION_TOOL_NAME);
-    confirmation.resolve(true);
-
-    await expect(pending).resolves.toMatchObject({
-      details: { status: "queued" },
-    });
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(1);
-    expect(harness.pi.setActiveTools).not.toHaveBeenCalled();
-  });
 });
 
 describe("automatic supercompact", () => {
@@ -3364,7 +2284,7 @@ describe("automatic supercompact", () => {
     );
     harness.setContextUsage({ tokens: 80, contextWindow: 100, percent: 80 });
     harness.triggerTurnEnd();
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(1);
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(1);
   });
 
   it("uses force directly at the force threshold and never opens a dialog", () => {
@@ -3373,7 +2293,7 @@ describe("automatic supercompact", () => {
       contextUsage: { tokens: 90, contextWindow: 100, percent: 90 },
     });
     harness.triggerTurnEnd();
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(0);
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(0);
     expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(1);
     expect(harness.messages(DECISION_REQUEST_TYPE)[0].content).toContain(
       "Automatic supercompact",
@@ -3381,35 +2301,21 @@ describe("automatic supercompact", () => {
     expect(harness.messages(DECISION_REQUEST_TYPE)[0].content).toContain(
       "Choose continue only for clearly unfinished, authorized work",
     );
-    expect(harness.ctx.ui.confirm).not.toHaveBeenCalled();
   });
 
-  it("prepares once at the soft threshold and bypasses confirmation", async () => {
+  it("prepares once at the soft threshold, and needs no permission for it", async () => {
     const harness = createHarness({
       globalConfig: automaticConfig,
       contextUsage: { tokens: 80, contextWindow: 100, percent: 80 },
     });
     harness.triggerTurnEnd();
     harness.triggerTurnEnd();
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(1);
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)[0].content).toContain(
-      "No confirmation is needed",
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(1);
+    expect(harness.messages(RUN_REQUEST_TYPE)[0].content).toContain(
+      "started by itself (not user-requested)",
     );
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)[0].content).toContain(
-      "choose continue if authorized work is clearly unfinished",
-    );
-
-    const result = await harness
-      .agentTool()
-      .execute(
-        "automatic-request",
-        publicParams(),
-        undefined,
-        undefined,
-        harness.ctx,
-      );
-    expect(result.details.authorization).toBe("automatic-no-confirm");
-    expect(harness.ctx.ui.confirm).not.toHaveBeenCalled();
+    await harness.command().handler("agent-driven-deny", harness.ctx);
+    await expect(requestList(harness)).resolves.toBeTruthy();
   });
 
   it("escalates only automatic preparation and does not duplicate force", () => {
@@ -3421,7 +2327,7 @@ describe("automatic supercompact", () => {
     harness.setContextUsage({ tokens: 90, contextWindow: 100, percent: 90 });
     harness.triggerTurnEnd();
     harness.triggerTurnEnd();
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(1);
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(1);
     expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(1);
   });
 
@@ -3433,7 +2339,7 @@ describe("automatic supercompact", () => {
     harness.triggerTurnEnd();
     harness.handlers.get("session_compact")?.({}, harness.ctx);
     harness.triggerTurnEnd();
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(2);
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(2);
 
     const below = createHarness({
       globalConfig: automaticConfig,
@@ -3445,7 +2351,7 @@ describe("automatic supercompact", () => {
     below.triggerTurnEnd();
     below.setContextUsage({ tokens: 80, contextWindow: 100, percent: 80 });
     below.triggerTurnEnd();
-    expect(below.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(2);
+    expect(below.messages(RUN_REQUEST_TYPE)).toHaveLength(2);
   });
 
   it("honors flag and session-command precedence and ignores unknown usage", async () => {
@@ -3480,14 +2386,14 @@ describe("automatic supercompact", () => {
       percent: null,
     });
     enabledBySession.triggerTurnEnd();
-    expect(enabledBySession.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(0);
+    expect(enabledBySession.messages(RUN_REQUEST_TYPE)).toHaveLength(0);
     enabledBySession.setContextUsage({
       tokens: 80,
       contextWindow: 100,
       percent: 80,
     });
     enabledBySession.triggerTurnEnd();
-    expect(enabledBySession.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(1);
+    expect(enabledBySession.messages(RUN_REQUEST_TYPE)).toHaveLength(1);
   });
 
   it("hides and shows the footer status", async () => {
@@ -3533,12 +2439,12 @@ describe("automatic supercompact", () => {
     harness.handlers.get("session_start")?.({ reason: "reload" }, harness.ctx);
     harness.setContextUsage({ tokens: 80, contextWindow: 100, percent: 80 });
     harness.triggerTurnEnd();
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(1);
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(1);
 
     harness.handlers.get("session_start")?.({ reason: "resume" }, harness.ctx);
     harness.handlers.get("session_compact")?.({}, harness.ctx);
     harness.triggerTurnEnd();
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(1);
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(1);
   });
 
   it("does not supersede explicit preparation at the force threshold", async () => {
@@ -3546,30 +2452,25 @@ describe("automatic supercompact", () => {
       globalConfig: automaticConfig,
       contextUsage: { tokens: 90, contextWindow: 100, percent: 90 },
     });
-    await beginPreparation(harness);
+    await startRun(harness);
     harness.triggerTurnEnd();
-    expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(0);
-    expect(harness.messages(PREPARATION_REQUEST_TYPE)).toHaveLength(1);
+    expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(0);
+    expect(harness.messages(RUN_REQUEST_TYPE)).toHaveLength(1);
   });
 
-  it("keeps automatic work independent from agent-request denial", async () => {
-    const harness = createHarness({
-      globalConfig: automaticConfig,
-      contextUsage: { tokens: 80, contextWindow: 100, percent: 80 },
-    });
-    harness.triggerTurnEnd();
-    await harness.command().handler("agent-driven-deny", harness.ctx);
-    const result = await harness
-      .agentTool()
-      .execute(
-        "automatic-request",
-        publicParams(),
-        undefined,
-        undefined,
-        harness.ctx,
-      );
-    expect(result.details.authorization).toBe("automatic-no-confirm");
-  });
+  it.each(["aborted", "error"])(
+    "does not start after a step that ended with: %s",
+    (outcome) => {
+      const harness = createHarness({
+        globalConfig: automaticConfig,
+        contextUsage: { tokens: 95, contextWindow: 100, percent: 95 },
+      });
+      harness.triggerTurnEnd(outcome);
+      expect(harness.pi.sendMessage).not.toHaveBeenCalled();
+      harness.triggerTurnEnd();
+      expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(1);
+    },
+  );
 
   it("fails closed for invalid automatic configuration", () => {
     for (const automatic of [
@@ -3584,7 +2485,7 @@ describe("automatic supercompact", () => {
         contextUsage: { tokens: 90, contextWindow: 100, percent: 90 },
       });
       harness.triggerTurnEnd();
-      expect(harness.messages(SUMMARY_REQUEST_TYPE)).toHaveLength(0);
+      expect(harness.pi.sendMessage).not.toHaveBeenCalled();
       expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
         expect.stringContaining("Ignoring invalid supercompact config"),
         "warning",
