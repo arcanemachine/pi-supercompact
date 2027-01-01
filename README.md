@@ -173,7 +173,8 @@ In the `pi-supercompact` namespace of Pi's `settings.json`, global (`~/.pi/agent
     },
     "reviewSections": false,
     "checkSummary": true,
-    "showStatus": true
+    "showStatus": true,
+    "hideCompacted": true
   }
 }
 ```
@@ -184,6 +185,7 @@ In the `pi-supercompact` namespace of Pi's `settings.json`, global (`~/.pi/agent
 - `reviewSections` (default `false`) asks you before the summary of a section, or of `run`, replaces anything.
 - `checkSummary` (default `true`): set it to `false` to use the summary of `force` as the agent wrote it. The others are always checked.
 - `showStatus` (default `true`): set it to `false` to hide the footer status. `/supercompact status hide` and `status show` change it for the live session. `/supercompact status` tells you the same and more, also when it is hidden.
+- `hideCompacted` (default `true`): at each compaction, sections from earlier ones shrink to one line in the chat, which keeps long sessions fast. `Ctrl+O` shows their summaries. The messages stay in the session, and Pi's `/tree` still lists them. Only the display changes, so you can set it to `false` and `/reload` to see everything again. Pi has no official way to do this: if an update of Pi breaks it, all messages are shown.
 
 With an invalid value, a warning is shown, and the agent may not compact by itself.
 

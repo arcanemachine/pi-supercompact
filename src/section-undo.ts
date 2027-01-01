@@ -16,6 +16,18 @@ function readMarkers<Marker>(branch: SessionEntry[], customType: string) {
   );
 }
 
+/** The sections on the branch that were not undone, oldest first. */
+export function readAppliedSections(branch: SessionEntry[]) {
+  const undone = new Set(
+    readMarkers<UndoMarker>(branch, UNDO_MARKER_TYPE).map(
+      ({ marker }) => marker.markerId,
+    ),
+  );
+  return readMarkers<SectionMarker>(branch, SECTION_MARKER_TYPE).filter(
+    ({ id }) => !undone.has(id),
+  );
+}
+
 /**
  * What brings back the latest section that is not undone yet: for each entry, the
  * edit that applied before (a section can hold an earlier summary), or else its
@@ -25,14 +37,7 @@ export function buildUndoChange(
   branch: SessionEntry[],
   contextEntryIds: ReadonlySet<string>,
 ): SectionChange<UndoMarker> {
-  const undone = new Set(
-    readMarkers<UndoMarker>(branch, UNDO_MARKER_TYPE).map(
-      ({ marker }) => marker.markerId,
-    ),
-  );
-  const section = readMarkers<SectionMarker>(branch, SECTION_MARKER_TYPE)
-    .filter(({ id }) => !undone.has(id))
-    .at(-1);
+  const section = readAppliedSections(branch).at(-1);
   if (!section) throw new Error("there is no compacted section.");
   const { marker } = section;
   if (!marker.entryIds.every((id) => contextEntryIds.has(id))) {

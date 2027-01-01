@@ -1,6 +1,6 @@
 {
   "name": "@arcanemachine/pi-supercompact",
-  "version": "0.21.1",
+  "version": "0.22.0",
   "description": "Power-user supercompaction workflow for Pi",
   "type": "module",
   "keywords": [

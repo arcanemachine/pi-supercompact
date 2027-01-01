@@ -51,6 +51,19 @@ export function describeEnds(from: string, to: string | undefined): string[] {
     : [`From: "${previewWords(from)}"`, `To:   "${previewWords(to)}"`];
 }
 
+/** The same on one line, with each end cut to its share of the width. */
+export function describeEndsInLine(
+  from: string,
+  to: string | undefined,
+  width: number,
+): string {
+  const quote = (text: string, room: number) =>
+    `"${truncateToWidth(previewWords(text), Math.max(room, 1), "…")}"`;
+  if (to === undefined) return quote(from, width - 2);
+  const room = Math.floor((width - '"" to ""'.length) / 2);
+  return `${quote(from, room)} to ${quote(to, room)}`;
+}
+
 export function buildSectionConfirmation(
   section: { description: string; from: string; to?: string },
   size: SectionSize,

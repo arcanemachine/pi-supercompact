@@ -20,8 +20,10 @@ import {
   Spacer,
   Text,
   truncateToWidth,
+  visibleWidth,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { createChatView, type HiddenSectionMarker } from "./chat-view.js";
 import {
   hasClaudeBridgeState,
   openClaudeBridgeSession,
@@ -79,6 +81,7 @@ import {
 import {
   buildSectionConfirmation,
   describeEnds,
+  describeEndsInLine,
   describeSizes,
   previewWords,
   SectionPicker,
@@ -208,6 +211,32 @@ interface SessionChoices {
   showStatus?: boolean;
 }
 
+/** One line, in place of messages that are not shown. */
+function createHiddenSectionLine(
+  marker: SectionMarker,
+  keyHint: (keybinding: "app.tools.expand", description: string) => string,
+  theme: Theme,
+) {
+  const title = "[section compacted]";
+  const hint = marker.summary ? keyHint("app.tools.expand", "to read it") : "";
+  return {
+    invalidate() {},
+    render(width: number): string[] {
+      const ends = describeEndsInLine(
+        marker.from,
+        marker.to,
+        width - title.length - visibleWidth(hint) - 4,
+      );
+      const line = [
+        theme.fg("customMessageLabel", theme.bold(title)),
+        theme.fg("customMessageText", ends),
+        hint,
+      ];
+      return [` ${truncateToWidth(line.filter(Boolean).join(" "), width - 1)}`];
+    },
+  };
+}
+
 /** Here, the choices survive `/reload`, but do not come back with an old session. */
 const memory = globalThis as { [SESSION_CHOICES]?: SessionChoices };
 
@@ -267,6 +296,8 @@ interface ConfiguredPolicy {
   checkSummary: boolean;
   /** Show the state in the footer. */
   showStatus: boolean;
+  /** Show older compacted sections as one line each. */
+  hideCompacted: boolean;
 }
 
 interface RawConfiguredPolicy {
@@ -276,6 +307,7 @@ interface RawConfiguredPolicy {
   reviewSections?: boolean;
   checkSummary?: boolean;
   showStatus?: boolean;
+  hideCompacted?: boolean;
 }
 
 type ConfigReadResult =
@@ -350,6 +382,7 @@ function readAgentRequestConfig(
     "reviewSections",
     "checkSummary",
     "showStatus",
+    "hideCompacted",
   ];
   if (!recognizedProperties.some((property) => property in namespace)) {
     return { kind: "absent" };
@@ -361,6 +394,7 @@ function readAgentRequestConfig(
     "reviewSections",
     "checkSummary",
     "showStatus",
+    "hideCompacted",
   ]) {
     if (property in namespace && typeof namespace[property] !== "boolean") {
       return {
@@ -420,6 +454,9 @@ function readAgentRequestConfig(
       ...(typeof namespace.showStatus === "boolean"
         ? { showStatus: namespace.showStatus }
         : {}),
+      ...(typeof namespace.hideCompacted === "boolean"
+        ? { hideCompacted: namespace.hideCompacted }
+        : {}),
       ...(isRecord(automatic)
         ? {
             automatic: {
@@ -451,6 +488,7 @@ function strictConfiguredPolicy(): ConfiguredPolicy {
     reviewSections: true,
     checkSummary: true,
     showStatus: true,
+    hideCompacted: true,
   };
 }
 
@@ -501,6 +539,7 @@ function policyFromConfig(
     reviewSections: config.reviewSections ?? false,
     checkSummary: config.checkSummary ?? true,
     showStatus: config.showStatus ?? true,
+    hideCompacted: config.hideCompacted ?? true,
   };
 }
 
@@ -894,10 +933,13 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return box;
   };
 
-  pi.registerEntryRenderer<SectionMarker>(
+  pi.registerEntryRenderer<HiddenSectionMarker>(
     SECTION_MARKER_TYPE,
     ({ data: marker }, { expanded, keyHint }, theme) => {
       if (!marker) return undefined;
+      if (marker.isHidden && !expanded) {
+        return createHiddenSectionLine(marker, keyHint, theme);
+      }
       const box = renderSectionRow("[section compacted]", marker, theme);
       if (marker.summary) {
         box.addChild(new Spacer(1));
@@ -922,6 +964,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     ({ data: marker }, _options, theme) =>
       marker && renderSectionRow("[section restored]", marker, theme),
   );
+
+  const chatView = createChatView();
+  /** Sections applied during a run, until the chat can be shown anew. */
+  let newlyApplied = 0;
 
   let request: SupercompactRequest | undefined;
   /** Shown by Pi's expandable compaction row, so the reply need not repeat it. */
@@ -1263,6 +1309,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     reviewSections = policy.reviewSections;
     checkSummary = policy.checkSummary;
     showStatus = policy.showStatus;
+    chatView.setHidesCompacted(policy.hideCompacted);
   };
 
   const clearDecisionState = (ctx?: ExtensionContext): void => {
@@ -1755,6 +1802,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
+    chatView.remove();
     dropSectionJob(ctx, SESSION_ENDED);
     stopCheck(ctx, SESSION_ENDED);
     lastRequest = undefined;
@@ -2146,7 +2194,19 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     );
   });
 
+  // Pi has saved the sections by then, and no reply is under way.
+  const showNewlyApplied = (ctx: ExtensionContext): void => {
+    const applied = newlyApplied;
+    newlyApplied = 0;
+    // Showing the chat anew removes the notification.
+    if (applied > 0 && chatView.refresh()) notifyApplied(ctx, applied);
+  };
+  pi.on("turn_start", (_event, ctx) => showNewlyApplied(ctx));
+
   pi.on("agent_settled", (_event, ctx) => {
+    // Only now does Pi add the `!` commands of the run to the chat. They are
+    // saved already, so showing the chat anew first would double them.
+    setTimeout(() => showNewlyApplied(ctx));
     runPromptOptions = undefined;
     // Until the summary is applied. That replaces the request, so the history
     // changes only once.
@@ -2826,6 +2886,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     dropSectionJob(job.ctx);
     notifyApplied(job.ctx, all.changes.length);
     if (all.changes.length === 0) return undefined;
+    newlyApplied = all.changes.length;
     const entries = [...event.entries, ...toDrafts(all)];
     if (!job.agentGoesOn) return { entries };
     const message = createAppliedMessage(job, all, isLastStep);

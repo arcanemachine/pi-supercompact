@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.22.0 - 2027-01-01
+
+- Shrink older compacted sections to one line in the chat, which keeps long sessions fast. The sections of the latest compaction stay in full until the next one. Set `hideCompacted` to `false` to show everything.
+
 ## 0.21.1 - 2027-01-01
 
 - Fix Pi's startup warning about the `typebox` dependency: use the copy that Pi provides, instead of installing another.

@@ -752,6 +752,7 @@ describe("configuration and live-session permission", () => {
       reviewSections: false,
       checkSummary: true,
       showStatus: true,
+      hideCompacted: true,
     });
   });
 
@@ -782,6 +783,7 @@ describe("configuration and live-session permission", () => {
       reviewSections: true,
       checkSummary: true,
       showStatus: true,
+      hideCompacted: true,
     });
   });
 
@@ -832,6 +834,7 @@ describe("configuration and live-session permission", () => {
       reviewSections: false,
       checkSummary: true,
       showStatus: true,
+      hideCompacted: true,
     });
   });
 

@@ -1,6 +1,7 @@
 import {
   convertToLlm,
   initTheme,
+  InteractiveMode,
   SessionManager,
   SettingsManager,
   type ExtensionAPI,
@@ -16,6 +17,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { Loader } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import extension from "../src/index.js";
@@ -322,6 +324,92 @@ describe("section command", () => {
     vi.spyOn(SettingsManager, "create").mockImplementation(() =>
       SettingsManager.inMemory(),
     );
+  });
+
+  it("shrinks an older section in the chat once the next one is applied", async () => {
+    const prototype = InteractiveMode.prototype as any;
+    const native = prototype.renderSessionEntries;
+    const draw = vi.fn((_entries: any[]) => {});
+    prototype.renderSessionEntries = draw;
+    try {
+      let isIdle = true;
+      const harness = createHarness({
+        idle: () => isIdle,
+        padding: " details".repeat(200),
+        replies: [1, 2, 3].flatMap(() => [WRITTEN, AGREED]),
+      });
+      const { ctx, session, emit } = harness;
+      const mode = Object.create(prototype, {
+        sessionManager: { value: session },
+        rebuildChatFromMessages: {
+          value: () => mode.renderSessionEntries(session.buildContextEntries()),
+        },
+      });
+      await harness.summarize();
+      mode.rebuildChatFromMessages();
+      const shown = () => JSON.stringify(draw.mock.lastCall?.[0]);
+      expect(shown()).toContain("second request");
+
+      harness.keys.splice(0, Infinity, HOME, ENTER, ENTER);
+      await harness.run();
+      isIdle = false;
+      await new Promise((done) => setTimeout(done, 5));
+      await harness.endTurn();
+      expect(draw).toHaveBeenCalledTimes(1);
+      ctx.ui.notify.mockClear();
+      emit("turn_start");
+      expect(draw).toHaveBeenCalledTimes(2);
+      expect(shown()).not.toContain('"content":"second request"');
+      expect(shown()).toContain("first request");
+      // Showing the chat anew has removed it.
+      expect(ctx.ui.notify).toHaveBeenCalledWith(APPLIED, "info");
+      emit("turn_start");
+      expect(draw).toHaveBeenCalledTimes(2);
+
+      // After the last step of a run, Pi comes first.
+      harness.keys.splice(0, Infinity, HOME, DOWN, DOWN, ENTER, ENTER);
+      isIdle = true;
+      await harness.run();
+      isIdle = false;
+      await new Promise((done) => setTimeout(done, 5));
+      await harness.endTurn();
+      emit("agent_settled");
+      expect(draw).toHaveBeenCalledTimes(2);
+      await new Promise((done) => setTimeout(done, 5));
+      expect(draw).toHaveBeenCalledTimes(3);
+
+      emit("session_shutdown");
+      expect(prototype.renderSessionEntries).toBe(draw);
+
+      createHarness({
+        settings: { "pi-supercompact": { hideCompacted: false } },
+      });
+      mode.rebuildChatFromMessages();
+      expect(shown()).toContain('"content":"second request"');
+    } finally {
+      // The setting outlives an instance, so back to the default.
+      createHarness();
+      prototype.renderSessionEntries = native;
+    }
+  });
+
+  it("shows a hidden section as one line, which opens to its summary", () => {
+    const { renderMarker } = createHarness();
+    const marker = {
+      from: "first ".repeat(40),
+      to: "last",
+      entryIds: ["a"],
+      before: 1000,
+      after: 100,
+      summary: "the secret is 80417",
+      isHidden: true,
+    };
+    const line = stripVTControlCharacters(renderMarker(marker));
+    expect(line).toMatch(
+      /^ \[section compacted\] "first .*…" to "last" ctrl\+o to read it$/,
+    );
+    expect(line.length).toBeLessThanOrEqual(80);
+    expect(renderMarker(marker, true)).toContain("the secret is 80417");
   });
 
   it("replaces the picked section with the summary", async () => {
