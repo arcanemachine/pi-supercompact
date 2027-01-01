@@ -22,7 +22,10 @@ import {
   truncateToWidth,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { openClaudeBridgeSession } from "./claude-bridge.js";
+import {
+  hasClaudeBridgeState,
+  openClaudeBridgeSession,
+} from "./claude-bridge.js";
 import {
   applyForcedPrompt,
   continueLastRequest,
@@ -2830,6 +2833,16 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   /** Not during a turn: the conversation would end in a call without a result. */
   const startQueuedSection = (): void => {
     if (sectionJob?.state !== "queued") return;
+    const { ctx } = sectionJob;
+    // Without the bridge's state, all messages would be sent again. It is there
+    // once the agent has finished.
+    if (
+      !ctx.isIdle() &&
+      ctx.model?.provider === CLAUDE_BRIDGE_PROVIDER &&
+      !hasClaudeBridgeState(ctx.sessionManager.getSessionId(), getAgentDir())
+    ) {
+      return;
+    }
     sectionJob.state = "summarizing";
     void summarizeInBackground(sectionJob);
   };

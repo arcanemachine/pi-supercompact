@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.20.0 - 2026-12-31
+
+- **Changed:** `/supercompact run` and the automatic preparation now work like a section: the agent prepares and picks where the current topic starts, and a checked summary replaces everything before that. It runs in the background, and `/supercompact section --undo` brings the messages back. 0.19.0 is the last version where they used Pi's compaction.
+- **Removed:** the tool `supercompact` and its confirmation dialog. The agent uses `supercompact_section`. With `agentRequestsRequireConfirmation` set to `true`, it may not compact by itself.
+- `/supercompact force` still uses Pi's compaction, also at `forceAtPercent`.
+- `Escape` cancels while the agent prepares or picks a section.
+- `force` cancels a section that is being compacted.
+- Fix the conversation being sent once more when a section was compacted in the first run of a session with Claude Bridge.
+
 ## 0.19.0 - 2026-12-31
 
 - An agent that compacts now has to say when to compact next (`compactNext`), or that it knows of no signal. It gets that back after the compaction, and as a reminder the next time.

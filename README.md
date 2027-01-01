@@ -6,7 +6,7 @@
 
 A [Pi](https://pi.dev) extension for deliberate, loss-resistant context compaction.
 
-It provides a focused pre-compaction checkpoint, optional automatic supercompaction, configurable confirmation and session-level or one-shot permissions for agent-driven requests, a full-context handoff stored directly as Pi's compaction summary, and conservative continuation of authorized work. An explicit `run` or `force` is itself the user authorization and never opens a confirmation dialog.
+The agent prepares, then picks where the current topic starts. Everything before that is replaced by a summary, which one side conversation writes and another checks against the original messages. The rest stays word for word. This runs in the background, and you can undo it. You can also compact only a part, let the agent compact by itself, or do it automatically when the context fills up.
 
 > Like this extension? See [my other Pi extensions](https://github.com/arcanemachine/pi-projects).
 
@@ -38,81 +38,35 @@ pi -e ./src/index.ts
 ## Commands
 
 ```text
-/supercompact
-/supercompact run [-c|--continue|-s|--stop] [extra context]
-/supercompact force [-c|--continue|-s|--stop] [extra context]
-/supercompact section [instructions]
-/supercompact section --agent [hint]
-/supercompact section --undo
-/supercompact agent-driven-allow
-/supercompact agent-driven-allow-once
-/supercompact agent-driven-deny
-/supercompact abort
-/supercompact auto-enable
-/supercompact auto-disable
+/supercompact                                                     menu
+/supercompact run [-c|--continue|-s|--stop] [extra context]       compact everything before the current topic
+/supercompact section [instructions]                              pick a part and compact only that
+/supercompact section --agent [hint]                              let the agent pick
+/supercompact section --undo                                      bring back what was compacted last
+/supercompact force [-c|--continue|-s|--stop] [extra context]     compact at once, with Pi's compaction
+/supercompact abort                                               cancel
+/supercompact agent-driven-allow|agent-driven-allow-once|agent-driven-deny
+/supercompact auto-enable|auto-disable
 /supercompact status [show|hide]
 ```
 
-`/supercompact` opens a menu with preparation, force, section compaction, automatic-supercompact controls, agent-driven permission controls, and abort. Preparation and force open a multiline editor for optional context. The menu's permission choices are the same no-dialog allow, one-shot allow, and deny controls exposed by the command forms.
-
-Automatic controls affect only percentage-triggered work. Agent-driven controls grant permission for the public tool to request compaction. Continuation flags apply only to explicit textual `run` and `force` commands; automatic and agent-driven workflows keep their existing continuation safeguards. Neither control grants the other.
-
-`/supercompact status hide` hides the footer status, such as `Supercompact: agent-driven-allow`, and `status show` brings it back. `/supercompact status` toggles it. The choice lasts for the live session, also after `/reload`. For a permanent default, set [`showStatus`](#configuration).
-
-### Automatic supercompact
-
-Automatic supercompact is off by default. When enabled, it checks context usage after each completed assistant turn:
-
-- At `prepareAtPercent` (default 80%), it starts the same careful preparation as `/supercompact run`.
-- At `forceAtPercent` (default 90%), it skips unfinished automatic preparation and starts the same immediate summary as `/supercompact force`.
-- If usage first reaches the force threshold, it takes the force path directly.
-- Automatic work does not open a confirmation dialog. `/supercompact abort` can cancel it before Pi starts native compaction.
-- Automatic prompts identify the threshold trigger rather than treating it as a user request. They preserve momentum: they prefer `continue` for clearly unfinished authorized work, retain the active objective and one exact next action, and stop only when work is complete, blocked, awaiting input or approval, or unsafe to continue.
-- Each threshold is tried once until usage falls below the soft threshold or compaction completes. An abort or failure does not retry immediately.
-
-Use `/supercompact auto-enable` or `/supercompact auto-disable` to override the setting for the live session. The choice survives `/reload`, but not a new, resumed, or forked session. It does not write configuration, and disabling it does not cancel automatic work already underway.
-
-### Prepare normally
+### Compact everything before the current topic
 
 ```text
 /supercompact run
-/supercompact run --stop preserve the accepted boundaries
-/supercompact run -c preserve the accepted boundaries and continue implementation
+/supercompact run --stop keep the exact error messages
 ```
 
-`run` does not compact immediately. It:
+1. The agent wraps up: it rereads the plans and docs that apply, fixes what is out of date, and finishes authorized work that needs no input from you. If it needs you, it asks and waits.
+2. It picks where the current topic starts, and tells you. If nothing is open, it takes everything.
+3. In the background, one side conversation writes the summary of everything before that, and another checks it. They settle the checker's points in up to three rounds. You and the agent can go on meanwhile.
+4. The summary replaces those messages, between two steps of the agent if it is working. If it has stopped, it is told to go on with unfinished work.
 
-1. Creates one pending preparation authorization.
-2. Sends a hidden steering prompt for a focused refresh-and-close checkpoint.
-3. Lets the agent finish already-authorized work that needs no new input, refresh relevant durable context, and verify or persist work when applicable.
-4. Requires the agent to surface blockers or questions, choose whether work should continue, and name one exact next action.
-5. Treats the run command itself as explicit user authorization, exactly like `force`: no final confirmation dialog opens, even headlessly.
-6. Writes the canonical summary directly from that authorization, uses it as Pi's compaction summary, and follows compaction with a short continuation message.
+`--stop` makes it wait for you afterwards instead, and `--continue` tells it to go on. Both must come first. If the writer and the checker do not agree, the latest version is used, and a warning says so.
 
-The checkpoint follows the active session's scope and rules. It does not assume that every session has a repository, files to edit, validation to run, or changes to commit.
+`Escape` cancels while the agent prepares. After that, use `/supercompact abort`. To get the messages back, see [below](#bring-back-a-section).
 
-`-c`, `--continue`, `-s`, and `--stop` are optional authoritative continuation flags. Each shorthand is equivalent to its long form. They must appear immediately after `run`; the selected value is carried through preparation and cannot be changed by the agent. A conflicting or unknown leading option is rejected. Use `/supercompact abort` to cancel a flagged preparation before it is consumed.
-
-If user input is required, the agent asks and waits. The one-off authorization remains pending across turns until it is used, canceled, denied, or replaced by session lifecycle activity.
-
-### Force immediately
-
-```text
-/supercompact force
-/supercompact force --stop
-/supercompact force --continue preserve the active objective
-```
-
-`force` immediately starts the continuation-decision, canonical-summary, and native-compaction workflow. It bypasses preparation and final confirmation because the command itself is explicit user authorization. It remains available when agent-driven requests are denied. An explicit `-c`, `--continue`, `-s`, or `--stop` must appear immediately after `force`; the selected value is authoritative and the dedicated decision turn must record that exact value. Use `/supercompact abort` to cancel a flagged force workflow before native compaction.
-
-### The summary is checked
-
-Before a summary replaces the conversation, a side conversation compares it with the messages. The writer then corrects the summary or declines each point, for up to three rounds. A line above the input shows how far they are, and `/supercompact abort` cancels. This applies to every full supercompaction, also automatic ones. To skip it, set [`checkSummary`](#configuration) to `false`.
-
-- If they do not agree, or the check fails, the latest version is used, and a warning says so.
-- If you write something meanwhile, or a background task reports, the agent handles that first. Then supercompaction starts over with a new decision and a new summary, which is not checked again.
-
-The side conversations use the session's model and its prompt cache, cannot run tools, and leave only their token usage in the session.
+Earlier summaries by Pi's own compaction stay in front, since only Pi can replace them.
 
 ### Compact a section
 
@@ -145,19 +99,20 @@ Both side conversations use the session's model and its prompt cache, cannot run
 /supercompact section --agent the debugging part
 ```
 
-The agent gets a list of your messages with their sizes, and your hint if you give one. If the choice is clear, it picks a finished part and tells you which. If not, it asks you first. The rest works as above, and the agent can go on working meanwhile. If it has stopped by the time the summary is applied, it is told to go on with unfinished work. `/supercompact abort` cancels it at any point.
+The agent gets a list of your messages with their sizes, and your hint if you give one. If the choice is clear, it picks a finished part and tells you which. If not, it asks you first. The rest works as above, and the agent can go on working meanwhile. If it has stopped by the time the summary is applied, it is told to go on with unfinished work. `Escape` cancels while it picks, and `/supercompact abort` at any point.
 
 Each number in the agent's list is a message of yours with all responses to it. A long response is split about every 20k tokens. The agent can pick several parts at once: they are summarized at the same time and applied together. If a summary fails or stays disputed, that part stays as it is, and you are told.
 
-### Let the agent compact sections by itself
+### Let the agent compact by itself
 
-After `/supercompact agent-driven-allow`, or with the matching [settings](#configuration), the agent can compact finished parts whenever it sees fit, without the command above. The same permission covers full supercompaction, so the agent can choose between them. `/supercompact agent-driven-allow-once` allows it for one time.
+After `/supercompact agent-driven-allow`, or with the matching [settings](#configuration) or flag, the agent can compact finished parts whenever it sees fit. It cannot pick about the latest 20k tokens. `reviewSections` does not apply to these.
 
-It cannot pick about the latest 20k tokens. You see a row for each part, and `/supercompact section --undo` brings back one after the other. The permission that asks for confirmation does not cover sections, and `reviewSections` does not apply to the ones that the agent starts itself.
+- `agent-driven-allow-once` allows it one time. It is used up once the agent has picked, and by `run`, `force` and `abort`.
+- `agent-driven-deny` stops it, also if the settings allow it.
 
-When the permission changes, a hidden line tells the agent with the next message. With a permission from the settings or a flag, it comes with the first one.
+The choice holds for the live session, also after `/reload` (`agent-driven-allow-once` does not), but not in a new, resumed or forked one. When it changes, a hidden line tells the agent with your next message. With a permission from the settings or a flag, that comes with the first one.
 
-With each compaction, the agent also says when to compact next (`compactNext`), or that it knows of no signal. It gets its own words back afterwards, and is reminded of them when it compacts again. So the plan does not depend on what a summary keeps. If you use `/supercompact force`, the last plan is carried over. After compacting sections, it is also told how much smaller its context is.
+With each compaction, the agent also says when to compact next (`compactNext`), or that it knows of no signal. It gets its own words back afterwards, and is reminded of them when it compacts again. So the plan does not depend on what a summary keeps. If you use `force`, the last plan is carried over. It is also told how much smaller its context is.
 
 ### Bring back a section
 
@@ -165,53 +120,52 @@ With each compaction, the agent also says when to compact next (`compactNext`), 
 /supercompact section --undo
 ```
 
-`--undo` gives the agent the original messages of the last compacted section again. Run it again for the one before. Unlike going back with `/tree`, it keeps everything that came later. It does not work once a full compaction has replaced the messages.
+`--undo` gives the agent the original messages of the last compacted section again, also after `run`. Run it again for the one before. Unlike going back with `/tree`, it keeps everything that came later. It does not work once a full compaction has replaced the messages.
 
-### Allow one agent-driven request
-
-```text
-/supercompact agent-driven-allow-once
-```
-
-`agent-driven-allow-once` arms the next valid agent-driven supercompaction without starting preparation or compaction itself. The user can then instruct the agent to complete the normal focused preparation and request supercompaction. The grant temporarily overlays denied or confirmation-required configured permission without changing it, and the request proceeds without a confirmation dialog. While armed, the status is `Supercompact: agent-driven-allow-once 🗜️ `.
-
-The grant is consumed only after a valid request successfully queues canonical-summary work. Invalid arguments, unavailable tools, or a synchronous queueing failure leave it armed; once work is queued, a later abort or failure does not re-arm it. Consumption automatically reveals the prior configured or live-session permission and status.
-
-If effective configured or live-session permission already allows requests without a confirmation dialog, the command warns and does not arm a redundant grant. The grant is in-memory only. Reloading, replacing, resuming, forking, or shutting down the session clears it, as do `abort`, `agent-driven-deny`, `run`, `force`, and `agent-driven-allow`. The command refuses to arm while a preparation, confirmation, summary, or compaction workflow is active.
-
-### Abort before native compaction
+### Compact at once
 
 ```text
-/supercompact abort
+/supercompact force
+/supercompact force --stop
 ```
 
-`abort` cancels pending preparation, an armed one-shot grant, an open confirmation, or queued or active canonical-summary work before native compaction begins. It also cancels a section compaction that is not applied yet, without stopping the agent's turn for it. It preserves configured and persistent live-session permission and does not change any tool schema. Calling it with no abortable workflow or one-shot grant reports `No supercompaction is active.` as an error.
+`force` is for a context that is nearly full. It skips the preparation and uses Pi's compaction, which also replaces earlier summaries:
 
-Pi does not expose native compaction cancellation to extensions. Once native compaction begins, press Escape in the TUI or use the host's native cancellation mechanism when available.
+1. The agent records whether to go on afterwards, unless you set `--continue` or `--stop`.
+2. It writes the summary in the session. Side conversations check it, unless [`checkSummary`](#configuration) is `false`.
+3. Pi replaces the conversation with that summary, and keeps the latest messages (`compaction.keepRecentTokens` in Pi's settings).
 
-### Live-session agent-driven permission
+You cannot go on meanwhile. If you write something during the check, the agent handles that first, and then it starts over, without another check. If writer and checker do not agree, or the check fails, the latest version is used, with a warning. If the summary has no `Next action`, Pi writes its own as well. `section --undo` does not work here, but you can go back in `/tree`.
 
-- `/supercompact agent-driven-allow` permits agent-driven requests for the current live extension session without opening a confirmation dialog.
-- `/supercompact agent-driven-allow-once` temporarily permits one request without the dialog, then restores the effective configured or live-session mode.
-- `/supercompact agent-driven-deny` revokes live-session permission and cancels an unused preparation, one-shot grant, or open confirmation.
+Before Pi's compaction begins, `Escape` or `/supercompact abort` cancels. During the check, only the command does.
 
-These commands update or arm session-local permission and never write configuration. They govern agent-driven calls only: a manual `run` or `force` is its own user authorization and never opens the confirmation dialog. Persistent live-session permission survives `/reload`, but is not saved in the session. One-shot permission uses only transient in-memory state and is cleared by reload. Starting a new process, creating or resuming a session, or forking discards runtime permission and reapplies configured denied or allowed permission.
+### Compact automatically
 
-## What happens to the conversation
+Off by default. When enabled, the extension looks at the context after each step of the agent:
 
-Supercompact writes one summary instead of two: Pi uses it directly while still dropping older messages and keeping recent ones. If that summary looks incomplete (missing a `Next action` section), Pi writes its own summary as well. In saved sessions, the full earlier conversation remains on disk and the agent is told where to search it if a detail is missing. Plain `/compact` and Pi's automatic compaction are unchanged.
+- At `prepareAtPercent` (80% by default), it starts the same as `run`.
+- At `forceAtPercent` (90%), it starts the same as `force`, also if the agent is still preparing. It does not interrupt a compaction that you started, or one whose summary is being written.
 
-While the summary is written, the chat shows Pi's spinner with `Compacting...` instead of the text. Afterwards, the summary is in Pi's `[compaction]` row, which opens and closes with `Ctrl+O`. If the summary reply is aborted or fails, compaction fails, or Pi writes its own summary, the full text shows in the chat instead.
+Each is tried once, until the context is below `prepareAtPercent` again. Automatic compaction needs no permission for the agent, and `abort` cancels it. `auto-enable` and `auto-disable` override the setting for the live session, also after `/reload`.
+
+Pi's own automatic compaction stays on as a fallback. To turn that off, set `compaction.enabled` to `false` in Pi's settings. Then nothing rescues a session that is too full.
+
+## Changed in 0.20.0
+
+Until 0.19.0, `run`, the automatic preparation and the agent's `supercompact` tool used Pi's compaction, like `force` does now: you had to wait, it could not be undone, and it kept a fixed number of tokens instead of the current topic. The tool and its confirmation dialog are gone, and the agent uses `supercompact_section` for everything. To go back, install 0.19.0:
+
+```bash
+pi install npm:@arcanemachine/pi-supercompact@0.19.0
+```
 
 ## Configuration
 
-Persistent request permission, optional confirmation, and automatic supercompact use the `pi-supercompact` namespace in Pi's `settings.json` files:
+In the `pi-supercompact` namespace of Pi's `settings.json`, global (`~/.pi/agent/settings.json`) or in a trusted project (`.pi/settings.json`), which overrides single values:
 
 ```json
 {
   "pi-supercompact": {
     "agentRequestsAllowed": true,
-    "agentRequestsRequireConfirmation": false,
     "automatic": {
       "enabled": true,
       "prepareAtPercent": 80,
@@ -224,160 +178,23 @@ Persistent request permission, optional confirmation, and automatic supercompact
 }
 ```
 
-The global settings file is `~/.pi/agent/settings.json`. A trusted project may
-override selected values in `<project>/.pi/settings.json`; Pi deep-merges nested
-objects, so omitted project values inherit the effective global values. Project
-settings are ignored for untrusted projects.
+- `agentRequestsAllowed` (default `false`) lets the agent compact by itself.
+- `agentRequestsRequireConfirmation` has no dialog anymore. If it is still `true`, the agent may not compact by itself, whatever `agentRequestsAllowed` says.
+- `automatic` is off unless `enabled` is `true`. Both percentages must be above 0 and below 100, with `prepareAtPercent` below `forceAtPercent`.
+- `reviewSections` (default `false`) asks you before the summary of a section, or of `run`, replaces anything.
+- `checkSummary` (default `true`): set it to `false` to use the summary of `force` as the agent wrote it. The others are always checked.
+- `showStatus` (default `true`): set it to `false` to hide the footer status. `/supercompact status [show|hide]` changes it for the live session.
 
-- `agentRequestsAllowed` defaults to `false` and is the only property that grants persistent agent-driven permission.
-- `agentRequestsRequireConfirmation` defaults to `false`. Set it to `true` to opt configured agent-driven requests into the final TUI or RPC confirmation dialog. It does not grant permission by itself.
-- `requireConfirmation` is no longer recognized or used.
-- `automatic` is optional. It enables automatic supercompact only when `enabled` is `true`. `prepareAtPercent` and `forceAtPercent` default to 80 and 90 when omitted. They must be finite percentages above 0 and below 100, with `prepareAtPercent` below `forceAtPercent`.
-- `reviewSections` defaults to `false`. Set it to `true` to confirm each summary of `/supercompact section` before it replaces anything. It does not apply to sections that the agent starts by itself.
-- `checkSummary` defaults to `true`. Set it to `false` to use the summary of a full supercompaction as the agent wrote it. Summaries of sections are always checked.
-- `showStatus` defaults to `true`. Set it to `false` to hide the footer status.
+With an invalid value, a warning is shown, and the agent may not compact by itself.
 
-For one Pi process, `--supercompact-auto` enables automatic supercompact and `--no-supercompact-auto` disables it. If both are supplied, the negative flag wins. Live `/supercompact auto-enable` or `/supercompact auto-disable` settings override flags; flags override trusted project or global configuration. These controls affect automatic triggering only, not the extension's tools or manual `/supercompact` commands.
+For one Pi process, `--supercompact-agent-allow` lets the agent compact by itself, `--supercompact-auto` enables automatic compaction, and `--no-supercompact-auto` disables it. Commands override flags, and flags override settings.
 
-`--supercompact-agent-allow` lets the agent compact by itself in one Pi process, like `/supercompact agent-driven-allow`. That command and `agent-driven-deny` override it.
+## Good to know
 
-Prepared `run` never opens a confirmation dialog—the command is the authorization. Config-authorized agent-driven requests follow this table:
-
-| `agentRequestsAllowed` | `agentRequestsRequireConfirmation` | Config-authorized request |
-| ---------------------- | ---------------------------------- | ------------------------- |
-| `false`                | either                             | Denied                    |
-| `true`                 | omitted or `false`                 | No dialog                 |
-| `true`                 | `true`                             | Confirm                   |
-
-`/supercompact agent-driven-allow` explicitly overrides configured permission for the live session and proceeds without a dialog. `/supercompact agent-driven-allow-once` overlays configured or live-session permission for one successfully queued request without mutating it. `/supercompact agent-driven-deny` blocks unprepared requests but does not prevent the user from creating a later one-off `run` or one-shot permission. `/supercompact force` always remains immediate and dialog-free, as does a prepared `run`.
-
-A recognized property with an invalid type or value makes that configuration invalid; invalid configuration fails closed to denied agent-driven requests and warns when UI is available.
-
-## Stable tools and authorization
-
-The extension registers these tools once when it loads and keeps their schemas active throughout the extension session:
-
-- `supercompact` — the public request interface
-- `supercompact_section` — compacts sections that the agent picks, after `/supercompact section --agent` or with its own permission
-- `record_supercompact_decision` — internal canonical-summary workflow control
-
-Tool visibility does not grant authority. The public tool checks effective configured or live-session permission, an unused `run` grant, or an armed one-shot grant; workflow and confirmation state; internal-tool availability; exact-next-action validity; UI capability when configured confirmation is enabled; and authorization again at the last applicable boundary. The internal tool accepts exactly one short call only during the dedicated continuation-decision phase, with no other tool calls, and all confirmed stop constraints intact. Incidental prose is tolerated. Calls outside that phase are ignored silently instead of generating corrective context. The following canonical-summary phase accepts only a non-empty ordinary Markdown handoff and no tool calls.
-
-The extension never changes Pi's active tool selection to enforce permission. If the user or host excludes a required extension tool, the extension respects that choice. `force` fails before creating workflow state when the internal decision tool is unavailable. Prepared requests only require the public request tool because they carry their continuation outcome directly; the extension explains when a required tool must be re-enabled or the extension reloaded with its tools available. `agent-driven-allow`, `agent-driven-allow-once`, and `agent-driven-deny` update or arm session-local permission while reporting that execution remains unavailable. `abort` never changes the active tool selection.
-
-## How it works
-
-The agent writes a working-memory summary while it still has the full conversation in context. The extension then runs Pi's compaction with that summary in place of Pi's own.
-
-Pi may automatically compact after the summary turn if that turn crosses the configured threshold. That compaction satisfies the workflow, so the extension does not compact twice. Because Pi has already written its own summary, the extension adds the full supercompact summary after it.
-
-Pi also has built-in automatic compaction. To make supercompact the only automatic compactor, disable Pi's compaction in `settings.json`:
-
-```json
-{
-  "compaction": {
-    "enabled": false
-  }
-}
-```
-
-This also disables Pi's automatic overflow recovery. If supercompact is aborted or cannot finish, Pi will not automatically rescue the session. Keep Pi's compaction enabled if you want it as a final fallback.
-
-### Preparation and confirmation
-
-The hidden preparation prompt asks the agent to:
-
-- re-read applicable plans, instructions, documentation, and referenced durable sources;
-- compare them with actual scoped state and focused verification;
-- fix scoped staleness introduced by active work without broadening the task;
-- finish only already-authorized, safe work that needs no user input;
-- surface blockers and ask and wait when user input is needed;
-- verify or persist completed work as required;
-- establish `continue` or `stop` and one exact next action that is authorized and needs no user input.
-
-The confirmation dialog whitespace-normalizes agent-created values—the next action and additional summary context—and limits them to the first 10 words plus `…` when longer. Major blocks are separated by one blank line. The complete values remain unchanged in workflow state, the canonical summary prompt, restored context, and continuation metadata, and user-supplied run context always travels in full through the same paths even though it never appears in a dialog.
-
-When configured confirmation is enabled, the extension locks it before opening the dialog and rechecks authorization afterward. Otherwise configured, live-session, one-shot, automatic, `run`, and `force` authorization opens no dialog and begins the same guarded canonical-summary path directly. A confirmed or explicitly authorized `stop` is a hard constraint. Without an explicit command flag, a `continue` choice is permission, not a mandate: the dedicated decision phase may conservatively choose `stop` when work is complete, blocked, awaiting input, or uncertain. Explicit `--continue` and `--stop` flags are authoritative user choices and cannot be changed by the agent; `/supercompact abort` is the pre-compaction cancellation path.
-
-### Canonical summary workflow
-
-For an unprepared `force` request, the extension:
-
-An explicit `--continue` or `--stop` flag does not remove the dedicated decision turn. It constrains that turn to record the selected value, while unflagged requests retain conservative agent-selected continuation.
-
-1. Queues a short, dedicated continuation-decision turn.
-2. Records a schema-validated `continue` or `stop` decision through the internal tool, with no other tool calls allowed.
-3. Queues a separate full-context canonical-summary turn.
-4. Writes the handoff as ordinary assistant Markdown, hidden in the TUI but kept in the session; this turn accepts no tool calls.
-5. Checks that summary in side conversations, unless `checkSummary` is `false`, and corrects it if needed.
-6. Runs Pi's compaction with the result.
-7. Sends a short hidden message with any authorized preparation details, the next action, and where to find the earlier transcript (in saved sessions).
-8. Continues once or waits according to the validated decision.
-
-Prepared requests already carry a validated continuation outcome from the preparation or public request call, so they skip the redundant decision turn and queue the Markdown handoff directly. For unprepared force requests, the split keeps the long handoff in ordinary Markdown while making the required tool call short and isolated. Incidental prose does not invalidate a response containing exactly one valid decision call and no other tools. Successful internal control calls are hidden from transcript presentation and terminate the decision turn without an acknowledgement round trip.
-
-After the summary is captured, the extension shows the continue-or-wait outcome once as a durable TUI transcript entry. The entry remains available in scrollback instead of disappearing like a transient notification. It is TUI-only session data: it does not enter model context, trigger another turn, or change the provider prompt prefix.
-
-### Summary contents
-
-The prompt prioritizes:
-
-- the current objective, direction, authorization boundaries, and actionable state;
-- open decisions and blockers;
-- verified results separately from mutable observations and reported information;
-- completed history compressed to outcomes and material rationale;
-- one concrete next action as the final section.
-
-Relevant resources are grouped by work horizon. Exact file paths remain available when files materially affect continuation. The model is instructed not to invent work, broaden scope, include transient identifiers, or treat optional follow-ups as authorized.
-
-### Queue, status, and caching
-
-When Pi is idle, preparation, decision, and summary messages trigger immediate steering turns. While Pi is responding, they are queued with steering semantics so the current tool batch finishes first.
-
-Operational status text is shown while the extension is preparing or awaiting configured confirmation:
-
-- `Supercompact: Preparing... 🗜️ `
-- `Supercompact: Awaiting confirmation 🗜️ `
-
-Explicit live-session permission and an armed one-shot grant add one of these status items:
-
-- `Supercompact: agent-driven-allow 🗜️ `
-- `Supercompact: agent-driven-allow-once 🗜️ `
-
-Every status string includes a trailing space after the emoji to separate adjacent status items. Configured permission is intentionally silent in the status area. Consuming or canceling a one-shot grant reveals the prior live-session status. `/supercompact agent-driven-deny` clears any live-session permission status, while a later `/supercompact agent-driven-allow` displays the new explicit override.
-
-`run`, `agent-driven-allow`, `agent-driven-allow-once`, `agent-driven-deny`, `abort`, configured confirmation, dialog-free execution, summary entry, settlement, and cleanup do not change the extension's active tool vector. This removes extension-caused mid-session schema invalidation and preserves an otherwise reusable prompt-cache prefix.
-
-It does not guarantee provider cache hits. Cache expiration, provider policy, model changes, unrelated extensions, host tool selection, system-prompt changes, and conversation-prefix differences can still cause misses.
-
-Completed or canceled preparation-control messages, stale summary requests, duplicate restored summaries, and completed internal decision artifacts are filtered from later provider context. Substantive preparation work and ordinary conversation remain available.
-
-### Headless behavior
-
-- TUI and RPC modes support the configured final confirmation dialog.
-- `force` works in print and JSON modes because it is explicit authorization.
-- `run` works headlessly because the command itself is the authorization and never opens a dialog, exactly like `force`.
-- Automatic supercompact works headlessly because it never asks for confirmation.
-- `agent-driven-allow`, `agent-driven-allow-once`, and `agent-driven-deny` update or arm session-local permission headlessly.
-- Configured confirmation-required agent execution fails closed without confirmation UI; configured default, live-session, prepared-run, and one-shot permission work headlessly while retaining every non-dialog guard.
-- The bare menu requires TUI or RPC mode, and `section` requires the TUI.
-
-### Failure behavior
-
-The workflow is bounded and leaves the session usable:
-
-- Concurrent preparation, confirmation, and compaction requests receive state-specific guidance.
-- Revocation or lifecycle replacement while confirmation is open prevents compaction.
-- Invalid decision arguments use Pi's normal correction loop without making the workflow terminal.
-- If the model omits or mixes the short decision call with other tools, the extension requests the decision again without starting summary generation while the automatic correction budget remains.
-- If the summary is empty, truncated, errored, or includes a tool call, the extension requests only the Markdown handoff again without repeating the decision.
-- Decision and summary correction nudges are bounded. Provider errors, truncation, and unusable responses leave the workflow active for a later retry or resend while the correction budget remains; pressing Escape cancels the extension-controlled workflow instead of requesting another correction.
-- `/supercompact abort` cancels extension-controlled work before native compaction; pressing Escape has the same effect while preparation, decision, or canonical-summary work is active. Idle `/supercompact abort` use reports an error.
-- Aborted, errored, truncated, or unusable summary turns never start manual compaction. An Escape abort clears the active pre-native workflow; provider errors and truncation preserve it for bounded recovery.
-- Native compaction failure prevents final context restoration, and active native compaction must be canceled through Escape or the host.
-- Queueing and compaction failures preserve the specific reason and do not retry automatically; a one-shot grant is retained only when canonical-summary work was never successfully queued.
-- Every exit path restores Pi's working message and clears confirmation and decision state without changing tool schemas.
-- Native compaction that already completed cannot be rolled back.
+- The extension registers two tools, `supercompact_section` and the internal `record_supercompact_decision`. They are always there, so that the prompt cache holds, but do nothing without permission. If you exclude one, the commands that need it say so.
+- In saved sessions, the original messages stay in the session file, and the agent is told where to look up a missing detail.
+- Without the terminal interface, `run`, `force`, automatic compaction and the permissions work. `section` does not, and the menu needs at least RPC mode. An idle session can then only be changed with one more turn of the agent.
+- With Claude Bridge, a compaction in the very first run of a session starts once the agent has finished. Before that, the whole conversation would be sent again.
 
 ## Development
 

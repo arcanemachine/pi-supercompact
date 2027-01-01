@@ -2470,5 +2470,23 @@ describe("section command", () => {
       expect(copies).toEqual(["state", "state", "state", "state"]);
       expect(readdirSync(stateDir)).toHaveLength(1);
     });
+
+    it("waits for the bridge's state until the agent has finished", async () => {
+      vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+      const agent = { idle: true };
+      const harness = createHarness({
+        provider: "claude-bridge",
+        idle: () => agent.idle,
+      });
+      await harness.run("run");
+      agent.idle = false;
+      await harness.pickAsAgent(1, 2);
+      await harness.endTurn();
+      expect(harness.requests).toHaveLength(0);
+
+      writeFileSync(getStatePath(harness.session.getSessionId()), "state");
+      await harness.endTurn();
+      expect(harness.requests).not.toHaveLength(0);
+    });
   });
 });

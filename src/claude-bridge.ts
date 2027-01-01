@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { copyFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 const LATE_SAVE_MS = 10_000;
@@ -7,6 +7,19 @@ const LATE_SAVE_MS = 10_000;
 export interface SideSession {
   id: string;
   close(): void;
+}
+
+function getStatePath(id: string, agentDir: string): string {
+  const hash = createHash("sha256").update(id, "utf16le").digest("hex");
+  return join(agentDir, "claude-bridge", "sessions", `s-${hash}.json`);
+}
+
+/** The bridge saves it for the first time after the first run of a session. */
+export function hasClaudeBridgeState(
+  sessionId: string,
+  agentDir: string,
+): boolean {
+  return existsSync(getStatePath(sessionId, agentDir));
 }
 
 /**
@@ -20,13 +33,9 @@ export function openClaudeBridgeSession(
   sessionId: string,
   agentDir: string,
 ): SideSession {
-  const getStatePath = (id: string) => {
-    const hash = createHash("sha256").update(id, "utf16le").digest("hex");
-    return join(agentDir, "claude-bridge", "sessions", `s-${hash}.json`);
-  };
   // The bridge reads the state of an ID only once, so an ID cannot be reused.
   const id = randomUUID();
-  const statePath = getStatePath(id);
+  const statePath = getStatePath(id, agentDir);
   const removeState = () => {
     try {
       rmSync(statePath, { force: true });
@@ -35,7 +44,7 @@ export function openClaudeBridgeSession(
     }
   };
   try {
-    copyFileSync(getStatePath(sessionId), statePath);
+    copyFileSync(getStatePath(sessionId, agentDir), statePath);
   } catch {
     // Without saved state, the bridge imports the conversation.
   }
