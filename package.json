@@ -1,6 +1,6 @@
 {
   "name": "@arcanemachine/pi-supercompact",
-  "version": "0.21.0",
+  "version": "0.21.1",
   "description": "Power-user supercompaction workflow for Pi",
   "type": "module",
   "keywords": [
@@ -31,7 +31,8 @@
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
   },
   "peerDependenciesMeta": {
     "@earendil-works/pi-ai": {
@@ -42,6 +43,9 @@
     },
     "@earendil-works/pi-tui": {
       "optional": true
+    },
+    "typebox": {
+      "optional": true
     }
   },
   "devDependencies": {
@@ -50,6 +54,7 @@
     "@earendil-works/pi-tui": "1.10.0",
     "@types/node": "^25.3.0",
     "prettier": "^3.8.3",
+    "typebox": "1.1.38",
     "typescript": "^5.9.3",
     "vitest": "^4.1.6"
   },
@@ -73,8 +78,5 @@
   },
   "publishConfig": {
     "access": "public"
-  },
-  "dependencies": {
-    "typebox": "1.1.38"
   }
 }

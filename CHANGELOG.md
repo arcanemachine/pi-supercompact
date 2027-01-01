@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.21.1 - 2027-01-01
+
+- Fix Pi's startup warning about the `typebox` dependency: use the copy that Pi provides, instead of installing another.
+
 ## 0.21.0 - 2027-01-01
 
 - **Changed:** clearer commands. The menu shows only the commands first, in alphabetical order, and the options of a command after a space. The old names are gone:
