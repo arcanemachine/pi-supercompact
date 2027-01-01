@@ -1222,6 +1222,32 @@ describe("section command", () => {
       },
     );
 
+    it("does not let the agent cancel a section that the user picked", async () => {
+      let problem: unknown;
+      const harness = createHarness({
+        onRequest: async () => {
+          problem ??= await harness.callSectionTool([]).catch((e: Error) => e);
+        },
+      });
+      await harness.run("agent-driven allow");
+      await harness.summarize();
+      expect(String(problem)).toContain("already being compacted");
+      expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(APPLIED, "info");
+    });
+
+    it.each(["run", "section --agent"])(
+      "does not let the agent cancel what it picked after %s",
+      async (command) => {
+        const harness = createHarness();
+        await harness.run("agent-driven allow");
+        await harness.run(command);
+        await harness.pickAsAgent(2, 2);
+        await expect(harness.callSectionTool([])).rejects.toThrow(
+          "already being compacted",
+        );
+      },
+    );
+
     it("keeps a one-time permission when the agent picks nothing", async () => {
       const harness = createHarness();
       await harness.run("agent-driven allow-once");
@@ -2645,6 +2671,49 @@ describe("section command", () => {
       expect(new Set([...ids, ownId]).size).toBe(3);
       expect(copies).toEqual(["state", "state", "state", "state"]);
       expect(readdirSync(stateDir)).toHaveLength(1);
+    });
+
+    it("lets the agent cancel its own compaction, and start another", async () => {
+      vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+      let cancel = true;
+      const replies: string[] = [];
+      const harness: ReturnType<typeof createHarness> = createHarness({
+        provider: "claude-bridge",
+        onRequest: async () => {
+          if (!cancel) return;
+          cancel = false;
+          const { content } = await harness.callSectionTool([]);
+          replies.push(content[0].text);
+        },
+        replies: ["unused", WRITTEN, AGREED],
+      });
+      const { ctx, requests, session } = harness;
+      writeFileSync(getStatePath(session.getSessionId()), "state");
+      const files = readdirSync(stateDir);
+      session.appendMessage({ role: "user", content: "latest", timestamp: 0 });
+      session.appendMessage(assistant("recent work ".repeat(8000)));
+      await harness.run("agent-driven allow");
+      const before = harness.readContext();
+      await harness.callSectionTool();
+      const { content } = await harness.callSectionTool([{ from: 2, to: 2 }]);
+      expect(content[0].text).toContain("call this with empty `sections`");
+      await harness.settle();
+
+      expect(replies).toEqual(["Canceled. Nothing is compacted."]);
+      expect(requests).toHaveLength(1);
+      expect(requests[0].options.signal.aborted).toBe(true);
+      expect(harness.readContext()).toBe(before);
+      expect(readdirSync(stateDir)).toEqual(files);
+      expect(harness.readWidget()).toBeUndefined();
+      expect(ctx.ui.notify).toHaveBeenLastCalledWith(
+        "Section compaction was canceled.",
+        "info",
+      );
+
+      await harness.callSectionTool();
+      await harness.callSectionTool([{ from: 2, to: 2 }]);
+      await harness.settle();
+      expect(requests).toHaveLength(3);
     });
 
     it("waits for the bridge's state until the agent has finished", async () => {

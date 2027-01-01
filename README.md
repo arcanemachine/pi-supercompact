@@ -105,7 +105,7 @@ Each number in the agent's list is a message of yours with all responses to it. 
 
 ### Let the agent compact by itself
 
-After `/supercompact agent-driven allow`, or with the matching [settings](#configuration) or flag, the agent can compact finished parts whenever it sees fit. It cannot pick about the latest 20k tokens. `reviewSections` does not apply to these.
+After `/supercompact agent-driven allow`, or with the matching [settings](#configuration) or flag, the agent can compact finished parts whenever it sees fit. It cannot pick about the latest 20k tokens. `reviewSections` does not apply to these. If you tell it that you don't want the compaction after all, it can cancel it until the summary is applied.
 
 - `agent-driven allow-once` allows it one time. It is used up once the agent has picked, and by `run`, `force` and `abort`.
 - `agent-driven deny` stops it, also if the settings allow it.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.23.0 - 2027-01-01
+
+- The agent can cancel a compaction that it started itself, for example when you tell it to wait. One that you started with a command is still yours to stop, with `/supercompact abort`.
+
 ## 0.22.0 - 2027-01-01
 
 - Shrink older compacted sections to one line in the chat, which keeps long sessions fast. The sections of the latest compaction stay in full until the next one. Set `hideCompacted` to `false` to show everything.

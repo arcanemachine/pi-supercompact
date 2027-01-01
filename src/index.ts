@@ -673,7 +673,8 @@ interface SectionJob {
   source: SectionRows;
   parts: SectionPart[];
   /** Set if the agent picked: the tool call that gave it the list, if one did. */
-  agentPick?: { listCallId?: string };
+  /** `isOwn`: the agent started it by itself, without a command. */
+  agentPick?: { listCallId?: string; isOwn: boolean };
   run?: RunOptions;
   /** The agent is told to go on if it has stopped by then. */
   agentGoesOn: boolean;
@@ -1678,12 +1679,23 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       _onUpdate,
       ctx,
     ) {
-      const obstacle = findAgentObstacle(ctx);
-      if (obstacle) throw new Error(obstacle);
       const reply = (text: string) => ({
         content: [{ type: "text" as const, text }],
         details: undefined,
       });
+      // The ones that came from a command are the user's to stop.
+      if (
+        sections?.length === 0 &&
+        sectionJob &&
+        sectionJob.state !== "picking" &&
+        sectionJob.agentPick?.isOwn
+      ) {
+        dropSectionJob(ctx);
+        notify(ctx, "Section compaction was canceled.");
+        return reply("Canceled. Nothing is compacted.");
+      }
+      const obstacle = findAgentObstacle(ctx);
+      if (obstacle) throw new Error(obstacle);
 
       if (!sections) {
         // After the command, the agent already has a list, and keeps that one.
@@ -1720,7 +1732,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         parts: picks.map(({ instructions, ...pick }) =>
           createPart(source, pick, instructions),
         ),
-        agentPick: { listCallId: callId },
+        agentPick: { listCallId: callId, isOwn: !asked },
         agentGoesOn: true,
         compactNext: compactNext.trim(),
         controller: new AbortController(),
@@ -1731,7 +1743,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       showSectionProgress(sectionJob, "Waiting for the agent's next step");
       const names = sectionJob.parts.map((part) => describePart(source, part));
       return reply(
-        `Compacting ${names.join("; ")}. It runs in the background and is applied by itself. Go on with your work meanwhile; do not wait for it.`,
+        `Compacting ${names.join("; ")}. It runs in the background and is applied by itself. Go on with your work meanwhile; do not wait for it.${asked ? "" : " If the user does not want it after all, call this with empty `sections` to cancel."}`,
       );
     },
   });
