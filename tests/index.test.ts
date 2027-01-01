@@ -398,6 +398,19 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
+/** Picks an entry by its name, in this dialog and the next ones. */
+function pickFromMenu(
+  harness: ReturnType<typeof createHarness>,
+  ...names: string[]
+) {
+  harness.ctx.ui.select.mockImplementation(
+    async (_title: string, items: string[]) => {
+      const name = names.shift();
+      return items.find((item) => item.startsWith(`${name}: `));
+    },
+  );
+}
+
 describe("commands and menu", () => {
   it("1. bare command opens the consolidated menu", async () => {
     const harness = createHarness();
@@ -410,51 +423,46 @@ describe("commands and menu", () => {
       expect.anything(),
     );
     expect(harness.command().description).toBe(
-      "Prepare, force, abort, or manage supercompaction",
+      "Summarize parts of the conversation to free up context",
     );
     harness.ctx.ui.select.mockResolvedValue(undefined);
 
     await harness.command().handler("", harness.ctx);
 
     expect(harness.ctx.ui.select).toHaveBeenCalledWith("Supercompact", [
-      "Compact everything before the current topic",
-      "Force a full compaction now, with Pi's compaction",
-      "Compact a section",
-      "Allow agent-driven requests for this session",
-      "Allow the next agent-driven request",
-      "Deny agent-driven supercompaction requests for this session",
-      "Enable automatic supercompact for this session",
-      "Abort the active supercompaction",
-      "Cancel",
+      "abort: Cancel a compaction being prepared or running",
+      "agent-driven: Control whether the agent may compact on its own",
+      "auto-when-full: Compact automatically when the context is nearly full",
+      "force: Summarize the full conversation now; no wrap-up or undo",
+      "run: Wrap up and summarize earlier topics in the background",
+      "section: Pick specific messages to replace with a summary",
+      "status: Show compaction settings and activity",
+      "undo: Restore messages replaced by the latest run or section",
     ]);
   });
 
   it("selecting allow in the menu enables the session mode", async () => {
     const harness = createHarness();
-    harness.ctx.ui.select.mockResolvedValue(
-      "Allow agent-driven requests for this session",
-    );
+    pickFromMenu(harness, "agent-driven", "allow");
 
     await harness.command().handler("", harness.ctx);
 
     expect(harness.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
-      "Supercompact: agent-driven-allow 🗜️ ",
+      "Supercompact: agent-driven allow 🗜️ ",
     );
     await requestList(harness);
   });
 
   it("selecting one-shot allow in the menu arms one request", async () => {
     const harness = createHarness();
-    harness.ctx.ui.select.mockResolvedValue(
-      "Allow the next agent-driven request",
-    );
+    pickFromMenu(harness, "agent-driven", "allow-once");
 
     await harness.command().handler("", harness.ctx);
 
     expect(harness.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
-      "Supercompact: agent-driven-allow-once 🗜️ ",
+      "Supercompact: agent-driven allow-once 🗜️ ",
     );
     const result = await requestList(harness);
     expect(result.content[0].text).toContain("Each number is a message");
@@ -462,9 +470,7 @@ describe("commands and menu", () => {
 
   it("2. menu run opens the editor and starts preparation only", async () => {
     const harness = createHarness();
-    harness.ctx.ui.select.mockResolvedValue(
-      "Compact everything before the current topic",
-    );
+    pickFromMenu(harness, "run");
     harness.ctx.ui.editor.mockResolvedValue("focus on context");
 
     await harness.command().handler("", harness.ctx);
@@ -477,9 +483,7 @@ describe("commands and menu", () => {
 
   it("3. menu force opens the editor and starts the decision phase immediately", async () => {
     const harness = createHarness();
-    harness.ctx.ui.select.mockResolvedValue(
-      "Force a full compaction now, with Pi's compaction",
-    );
+    pickFromMenu(harness, "force");
     harness.ctx.ui.editor.mockResolvedValue("force context");
 
     await harness.command().handler("", harness.ctx);
@@ -589,136 +593,119 @@ describe("commands and menu", () => {
     }
     expect(harness.pi.sendMessage).not.toHaveBeenCalled();
     expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | section --agent [hint] | section --undo | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | status [show|hide] | abort]",
+      expect.stringContaining("Usage: /supercompact <command>"),
       "error",
     );
   });
 
-  it("6. completion exposes every supported positional command", () => {
+  describe("completion", () => {
+    const complete = (prefix: string) =>
+      createHarness()
+        .command()
+        .getArgumentCompletions(prefix)
+        ?.map((item: { value: string }) => item.value);
+
+    it("shows only the commands first, in alphabetical order", () => {
+      const names = [
+        "abort",
+        "agent-driven",
+        "auto-when-full",
+        "force",
+        "run",
+        "section",
+        "status",
+        "undo",
+      ];
+      expect(complete("")).toEqual(names);
+      expect([...names].sort()).toEqual(names);
+      expect(complete("a")).toEqual([
+        "abort",
+        "agent-driven",
+        "auto-when-full",
+      ]);
+      expect(complete("status")).toEqual(["status"]);
+    });
+
+    it("shows the options after a space", () => {
+      expect(
+        createHarness().command().getArgumentCompletions("status "),
+      ).toEqual([
+        {
+          value: "status hide",
+          label: "hide",
+          description: "Hide supercompact status in Pi's footer",
+        },
+        {
+          value: "status show",
+          label: "show",
+          description: "Show supercompact status in Pi's footer",
+        },
+      ]);
+      expect(complete("agent-driven ")).toEqual([
+        "agent-driven allow",
+        "agent-driven allow-once",
+        "agent-driven deny",
+      ]);
+      expect(complete("auto-when-full ")).toEqual([
+        "auto-when-full off",
+        "auto-when-full on",
+      ]);
+      expect(complete("run ")).toEqual(["run --continue", "run --stop"]);
+      expect(complete("force --s")).toEqual(["force --stop"]);
+      expect(complete("section -")).toEqual(["section --agent"]);
+    });
+
+    it("closes when nothing is left to complete", () => {
+      for (const prefix of [
+        "undo",
+        "abort ",
+        "status show",
+        "run -c",
+        "run keep the names",
+        "nothing ",
+        "nothing",
+      ]) {
+        expect(complete(prefix)).toBeUndefined();
+      }
+      // It is also the start of another one.
+      expect(complete("agent-driven allow")).toHaveLength(2);
+    });
+  });
+
+  it("asks for the option when it is missing", async () => {
     const harness = createHarness();
-    expect(harness.command().getArgumentCompletions("")).toEqual(
-      [
-        [
-          "run",
-          "run [-c | --continue | -s | --stop]",
-          "Prepare, then compact everything before the current topic",
-        ],
-        [
-          "force",
-          "force [-c | --continue | -s | --stop]",
-          "Compact now, with Pi's compaction and no preparation",
-        ],
-        [
-          "section",
-          "section [instructions]",
-          "Pick a part of the conversation and compact only that",
-        ],
-        [
-          "section --agent",
-          "section --agent [hint]",
-          "Let the agent pick the part to compact",
-        ],
-        [
-          "section --undo",
-          "section --undo",
-          "Bring back the last compacted section",
-        ],
-        ["auto-enable", "auto-enable", "Enable automatic supercompaction"],
-        ["auto-disable", "auto-disable", "Disable automatic supercompaction"],
-        [
-          "agent-driven-allow",
-          "agent-driven-allow",
-          "Allow autonomous agent-driven supercompaction",
-        ],
-        [
-          "agent-driven-allow-once",
-          "agent-driven-allow-once",
-          "Allow a single autonomous agent-driven supercompaction",
-        ],
-        [
-          "agent-driven-deny",
-          "agent-driven-deny",
-          "Stop the agent from compacting by itself",
-        ],
-        ["status", "status", "Show or hide the footer status"],
-        ["status show", "status show", "Show the footer status"],
-        ["status hide", "status hide", "Hide the footer status"],
-        ["abort", "abort", "Cancel supercompaction"],
-      ].map(([value, label, description]) => ({
-        value,
-        label,
-        description,
-      })),
+    pickFromMenu(harness, "on");
+    await harness.command().handler("auto-when-full", harness.ctx);
+    expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
+      "auto-when-full is on during this session.",
+      "info",
     );
-    expect(harness.command().getArgumentCompletions("run --")).toEqual([
-      {
-        value: "run --continue",
-        label: "--continue",
-        description: "First option; override continuation to continue",
-      },
-      {
-        value: "run --stop",
-        label: "--stop",
-        description: "First option; override continuation to stop",
-      },
-    ]);
-    expect(harness.command().getArgumentCompletions("force --s")).toEqual([
-      {
-        value: "force --stop",
-        label: "--stop",
-        description: "First option; override continuation to stop",
-      },
-    ]);
-    expect(harness.command().getArgumentCompletions("force -")).toEqual([
-      {
-        value: "force -c",
-        label: "-c",
-        description: "Shorthand for --continue",
-      },
-      {
-        value: "force --continue",
-        label: "--continue",
-        description: "First option; override continuation to continue",
-      },
-      {
-        value: "force -s",
-        label: "-s",
-        description: "Shorthand for --stop",
-      },
-      {
-        value: "force --stop",
-        label: "--stop",
-        description: "First option; override continuation to stop",
-      },
-    ]);
   });
 
   it("7. removed, malformed, and legacy commands report the new usage without changing state", async () => {
     const harness = createHarness();
     for (const command of [
       "enable",
-      "disable",
       "allow",
-      "allow-noconfirm",
-      "allow-noconfirm-once",
-      "deny",
-      "agent-driven-allow-noconfirm",
-      "agent-driven-allow-noconfirm-once",
-      "auto-enable extra",
-      "auto-disable extra",
-      "agent-driven-allow extra",
-      "agent-driven-allow-once extra",
-      "agent-driven-deny extra",
+      "auto-enable",
+      "agent-driven-allow",
+      "agent-driven allow extra",
+      "auto-when-full maybe",
+      "section --undo",
+      "section --agents",
+      "status maybe",
       "abort extra",
+      "undo extra",
       "legacy bare context",
     ]) {
+      harness.ctx.ui.notify.mockClear();
       await harness.command().handler(command, harness.ctx);
+      expect(harness.ctx.ui.notify, command).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("Usage: /supercompact <command>"),
+        "error",
+      );
     }
     expect(harness.pi.sendMessage).not.toHaveBeenCalled();
-    expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-      "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | section --agent [hint] | section --undo | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | status [show|hide] | abort]",
-      "error",
-    );
   });
 
   it("8. run and force work headlessly while the menu requires UI", async () => {
@@ -870,7 +857,7 @@ describe("configuration and live-session permission", () => {
       AGENT_TOOL_NAME,
     ]);
     await expect(requestList(harness)).rejects.toThrow(
-      /\/supercompact (run|agent-driven-allow(?:-once)?)/,
+      /\/supercompact (run|agent-driven allow(?:-once)?)/,
     );
   });
 
@@ -883,7 +870,7 @@ describe("configuration and live-session permission", () => {
       "needs the user's permission",
     );
 
-    await harness.command().handler("agent-driven-allow", harness.ctx);
+    await harness.command().handler("agent-driven allow", harness.ctx);
     await expect(requestList(harness)).resolves.toBeTruthy();
   });
 
@@ -952,7 +939,7 @@ describe("configuration and live-session permission", () => {
       globalConfig: '{"agentRequestsAllowed":false}',
     });
     const reads = (SettingsManager.create as any).mock.calls.length;
-    await harness.command().handler("agent-driven-allow", harness.ctx);
+    await harness.command().handler("agent-driven allow", harness.ctx);
     expect((SettingsManager.create as any).mock.calls).toHaveLength(reads);
     await expect(requestList(harness)).resolves.toBeTruthy();
   });
@@ -962,7 +949,7 @@ describe("configuration and live-session permission", () => {
       globalConfig: '{"agentRequestsAllowed":true}',
     });
     const reads = (SettingsManager.create as any).mock.calls.length;
-    await harness.command().handler("agent-driven-deny", harness.ctx);
+    await harness.command().handler("agent-driven deny", harness.ctx);
     expect((SettingsManager.create as any).mock.calls).toHaveLength(reads);
     await expect(requestList(harness)).rejects.toThrow(
       "needs the user's permission",
@@ -973,7 +960,7 @@ describe("configuration and live-session permission", () => {
     const harness = createHarness({
       globalConfig: '{"agentRequestsAllowed":true}',
     });
-    await harness.command().handler("agent-driven-deny", harness.ctx);
+    await harness.command().handler("agent-driven deny", harness.ctx);
     await expect(requestList(harness)).rejects.toThrow(
       "needs the user's permission",
     );
@@ -984,10 +971,10 @@ describe("configuration and live-session permission", () => {
   it("17. repeated allow and deny keep stable, unique schemas", async () => {
     const harness = createHarness();
     const initialTools = harness.activeTools();
-    await harness.command().handler("agent-driven-allow", harness.ctx);
-    await harness.command().handler("agent-driven-allow", harness.ctx);
-    await harness.command().handler("agent-driven-deny", harness.ctx);
-    await harness.command().handler("agent-driven-deny", harness.ctx);
+    await harness.command().handler("agent-driven allow", harness.ctx);
+    await harness.command().handler("agent-driven allow", harness.ctx);
+    await harness.command().handler("agent-driven deny", harness.ctx);
+    await harness.command().handler("agent-driven deny", harness.ctx);
     expect(harness.activeTools()).toEqual(initialTools);
     expect(
       harness.activeTools().filter((name) => name === AGENT_TOOL_NAME),
@@ -1008,23 +995,23 @@ describe("configuration and live-session permission", () => {
       undefined,
     );
 
-    await harness.command().handler("agent-driven-deny", harness.ctx);
+    await harness.command().handler("agent-driven deny", harness.ctx);
     expect(harness.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
       undefined,
     );
 
-    await harness.command().handler("agent-driven-allow", harness.ctx);
+    await harness.command().handler("agent-driven allow", harness.ctx);
     expect(harness.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
-      "Supercompact: agent-driven-allow 🗜️ ",
+      "Supercompact: agent-driven allow 🗜️ ",
     );
 
-    await harness.command().handler("agent-driven-deny", harness.ctx);
-    await harness.command().handler("agent-driven-allow", harness.ctx);
+    await harness.command().handler("agent-driven deny", harness.ctx);
+    await harness.command().handler("agent-driven allow", harness.ctx);
     expect(harness.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
-      "Supercompact: agent-driven-allow 🗜️ ",
+      "Supercompact: agent-driven allow 🗜️ ",
     );
   });
 
@@ -1050,17 +1037,17 @@ describe("configuration and live-session permission", () => {
 describe("session-only no-confirm permission", () => {
   it("keeps allow dialog-free and deny revokes the session permission", async () => {
     const allowed = createHarness();
-    await allowed.command().handler("agent-driven-allow", allowed.ctx);
-    await allowed.command().handler("agent-driven-allow", allowed.ctx);
+    await allowed.command().handler("agent-driven allow", allowed.ctx);
+    await allowed.command().handler("agent-driven allow", allowed.ctx);
     await requestList(allowed);
 
     const deniedNoConfirm = createHarness();
     await deniedNoConfirm
       .command()
-      .handler("agent-driven-allow", deniedNoConfirm.ctx);
+      .handler("agent-driven allow", deniedNoConfirm.ctx);
     await deniedNoConfirm
       .command()
-      .handler("agent-driven-deny", deniedNoConfirm.ctx);
+      .handler("agent-driven deny", deniedNoConfirm.ctx);
     await expect(requestList(deniedNoConfirm)).rejects.toThrow(
       "needs the user's permission",
     );
@@ -1068,10 +1055,10 @@ describe("session-only no-confirm permission", () => {
     const deniedAllowed = createHarness();
     await deniedAllowed
       .command()
-      .handler("agent-driven-allow", deniedAllowed.ctx);
+      .handler("agent-driven allow", deniedAllowed.ctx);
     await deniedAllowed
       .command()
-      .handler("agent-driven-deny", deniedAllowed.ctx);
+      .handler("agent-driven deny", deniedAllowed.ctx);
     await expect(requestList(deniedAllowed)).rejects.toThrow(
       "needs the user's permission",
     );
@@ -1081,7 +1068,7 @@ describe("session-only no-confirm permission", () => {
     const noConfirm = createHarness({
       globalConfig: '{"agentRequestsAllowed":false}',
     });
-    await noConfirm.command().handler("agent-driven-allow", noConfirm.ctx);
+    await noConfirm.command().handler("agent-driven allow", noConfirm.ctx);
     noConfirm.handlers.get("session_start")?.(
       { reason: "reload" },
       noConfirm.ctx,
@@ -1089,13 +1076,13 @@ describe("session-only no-confirm permission", () => {
     await requestList(noConfirm);
     expect(noConfirm.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
-      "Supercompact: agent-driven-allow 🗜️ ",
+      "Supercompact: agent-driven allow 🗜️ ",
     );
 
     const denied = createHarness({
       globalConfig: '{"agentRequestsAllowed":true}',
     });
-    await denied.command().handler("agent-driven-deny", denied.ctx);
+    await denied.command().handler("agent-driven deny", denied.ctx);
     denied.handlers.get("session_start")?.({ reason: "reload" }, denied.ctx);
     await expect(requestList(denied)).rejects.toThrow(
       "needs the user's permission",
@@ -1122,9 +1109,9 @@ describe("one-shot no-confirm permission", () => {
     });
     await configured
       .command()
-      .handler("agent-driven-allow-once", configured.ctx);
+      .handler("agent-driven allow-once", configured.ctx);
     expect(configured.ctx.ui.notify).toHaveBeenLastCalledWith(
-      expect.stringContaining("already allowed"),
+      expect.stringContaining("may already compact"),
       "warning",
     );
     expect(configured.ctx.ui.setStatus).toHaveBeenLastCalledWith(
@@ -1134,17 +1121,17 @@ describe("one-shot no-confirm permission", () => {
     await expect(requestList(configured)).resolves.toBeTruthy();
 
     const liveSession = createHarness();
-    await liveSession.command().handler("agent-driven-allow", liveSession.ctx);
+    await liveSession.command().handler("agent-driven allow", liveSession.ctx);
     await liveSession
       .command()
-      .handler("agent-driven-allow-once", liveSession.ctx);
+      .handler("agent-driven allow-once", liveSession.ctx);
     expect(liveSession.ctx.ui.notify).toHaveBeenLastCalledWith(
-      expect.stringContaining("already allowed"),
+      expect.stringContaining("may already compact"),
       "warning",
     );
     expect(liveSession.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
-      "Supercompact: agent-driven-allow 🗜️ ",
+      "Supercompact: agent-driven allow 🗜️ ",
     );
     await expect(requestList(liveSession)).resolves.toBeTruthy();
 
@@ -1153,22 +1140,22 @@ describe("one-shot no-confirm permission", () => {
     });
     await overriddenConfig
       .command()
-      .handler("agent-driven-deny", overriddenConfig.ctx);
+      .handler("agent-driven deny", overriddenConfig.ctx);
     await overriddenConfig
       .command()
-      .handler("agent-driven-allow-once", overriddenConfig.ctx);
+      .handler("agent-driven allow-once", overriddenConfig.ctx);
     expect(overriddenConfig.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
-      "Supercompact: agent-driven-allow-once 🗜️ ",
+      "Supercompact: agent-driven allow-once 🗜️ ",
     );
   });
 
   it("does not arm while another workflow is active", async () => {
     const harness = createHarness();
     await harness.command().handler("force", harness.ctx);
-    await harness.command().handler("agent-driven-allow-once", harness.ctx);
+    await harness.command().handler("agent-driven allow-once", harness.ctx);
     expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-      expect.stringContaining("already active"),
+      expect.stringContaining("already under way"),
       "warning",
     );
     expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(1);
@@ -1176,25 +1163,25 @@ describe("one-shot no-confirm permission", () => {
 
   it("abort, agent-driven denial, and superseding commands clear an unused grant", async () => {
     const aborted = createHarness();
-    await aborted.command().handler("agent-driven-allow-once", aborted.ctx);
+    await aborted.command().handler("agent-driven allow-once", aborted.ctx);
     await aborted.command().handler("abort", aborted.ctx);
     expect(aborted.ctx.ui.notify).toHaveBeenLastCalledWith(
-      "Pending one-shot agent-driven permission was canceled.",
+      "The permission to compact one time was canceled.",
       "info",
     );
     await expect(requestList(aborted)).rejects.toThrow(
-      /\/supercompact (run|agent-driven-allow(?:-once)?)/,
+      /\/supercompact (run|agent-driven allow(?:-once)?)/,
     );
 
     const denied = createHarness();
-    await denied.command().handler("agent-driven-allow-once", denied.ctx);
-    await denied.command().handler("agent-driven-deny", denied.ctx);
+    await denied.command().handler("agent-driven allow-once", denied.ctx);
+    await denied.command().handler("agent-driven deny", denied.ctx);
     await expect(requestList(denied)).rejects.toThrow(
       "needs the user's permission",
     );
 
     const run = createHarness();
-    await run.command().handler("agent-driven-allow-once", run.ctx);
+    await run.command().handler("agent-driven allow-once", run.ctx);
     await startRun(run);
     await run.command().handler("abort", run.ctx);
     await expect(requestList(run)).rejects.toThrow(
@@ -1202,7 +1189,7 @@ describe("one-shot no-confirm permission", () => {
     );
 
     const force = createHarness();
-    await force.command().handler("agent-driven-allow-once", force.ctx);
+    await force.command().handler("agent-driven allow-once", force.ctx);
     await force.command().handler("force", force.ctx);
     await force.command().handler("abort", force.ctx);
     await expect(requestList(force)).rejects.toThrow(
@@ -1210,8 +1197,8 @@ describe("one-shot no-confirm permission", () => {
     );
 
     const allowed = createHarness();
-    await allowed.command().handler("agent-driven-allow-once", allowed.ctx);
-    await allowed.command().handler("agent-driven-allow", allowed.ctx);
+    await allowed.command().handler("agent-driven allow-once", allowed.ctx);
+    await allowed.command().handler("agent-driven allow", allowed.ctx);
     await requestList(allowed);
   });
 
@@ -1222,11 +1209,11 @@ describe("one-shot no-confirm permission", () => {
       { name: "session_shutdown", payload: {} },
     ]) {
       const harness = createHarness();
-      await harness.command().handler("agent-driven-allow-once", harness.ctx);
+      await harness.command().handler("agent-driven allow-once", harness.ctx);
       expect(harness.pi.appendEntry).not.toHaveBeenCalled();
       harness.handlers.get(event.name)?.(event.payload, harness.ctx);
       expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
-        "Pending one-shot agent-driven permission was canceled.",
+        "The permission to compact one time was canceled.",
         "info",
       );
       await expect(requestList(harness)).rejects.toThrow(
@@ -1306,7 +1293,7 @@ describe("force path", () => {
 
   it("38. force remains usable while agent requests are denied", async () => {
     const harness = createHarness();
-    await harness.command().handler("agent-driven-deny", harness.ctx);
+    await harness.command().handler("agent-driven deny", harness.ctx);
     await harness.command().handler("force", harness.ctx);
     expect(harness.messages(DECISION_REQUEST_TYPE)).toHaveLength(1);
   });
@@ -1340,7 +1327,7 @@ describe("abort command", () => {
 
   it("supports abort from the command menu", async () => {
     const harness = createHarness();
-    harness.ctx.ui.select.mockResolvedValue("Abort the active supercompaction");
+    pickFromMenu(harness, "abort");
 
     await harness.command().handler("", harness.ctx);
 
@@ -1433,13 +1420,13 @@ describe("workflow and caching-sensitive state", () => {
 
   it("44. session allow remains active after workflow success and failure", async () => {
     const success = createHarness();
-    await success.command().handler("agent-driven-allow", success.ctx);
+    await success.command().handler("agent-driven allow", success.ctx);
     await beginForceSummary(success);
     await compactSuccessfully(success);
     expect(success.activeTools()).toContain(AGENT_TOOL_NAME);
 
     const failure = createHarness();
-    await failure.command().handler("agent-driven-allow", failure.ctx);
+    await failure.command().handler("agent-driven allow", failure.ctx);
     await beginForceSummary(failure);
     await recordSummaryDecision(failure, "stop");
     failure.handlers.get("agent_settled")?.({}, failure.ctx);
@@ -1451,7 +1438,7 @@ describe("workflow and caching-sensitive state", () => {
     const harness = createHarness();
     const initialTools = harness.activeTools();
     await beginForceSummary(harness);
-    await harness.command().handler("agent-driven-deny", harness.ctx);
+    await harness.command().handler("agent-driven deny", harness.ctx);
     expect(harness.activeTools()).toEqual(initialTools);
     await recordSummaryDecision(harness, "stop");
     harness.handlers.get("agent_settled")?.({}, harness.ctx);
@@ -1461,7 +1448,7 @@ describe("workflow and caching-sensitive state", () => {
   it("47. internal decision cleanup leaves both schemas active", async () => {
     const harness = createHarness();
     const initialTools = harness.activeTools();
-    await harness.command().handler("agent-driven-allow", harness.ctx);
+    await harness.command().handler("agent-driven allow", harness.ctx);
     await beginForceSummary(harness);
     await recordSummaryDecision(harness, "stop");
     expect(harness.activeTools()).toEqual(initialTools);
@@ -1587,25 +1574,25 @@ describe("preserved workflow regressions", () => {
 
   it("reports host exclusion while all permission commands still update state", async () => {
     const harness = createHarness({ allowAgentTool: false });
-    await harness.command().handler("agent-driven-allow", harness.ctx);
+    await harness.command().handler("agent-driven allow", harness.ctx);
     expect(harness.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
-      "Supercompact: agent-driven-allow 🗜️ ",
+      "Supercompact: agent-driven allow 🗜️ ",
     );
     expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
       expect.stringContaining("Execution remains unavailable"),
       "warning",
     );
-    await harness.command().handler("agent-driven-allow", harness.ctx);
+    await harness.command().handler("agent-driven allow", harness.ctx);
     expect(harness.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
-      "Supercompact: agent-driven-allow 🗜️ ",
+      "Supercompact: agent-driven allow 🗜️ ",
     );
     expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
       expect.stringContaining("Execution remains unavailable"),
       "warning",
     );
-    await harness.command().handler("agent-driven-deny", harness.ctx);
+    await harness.command().handler("agent-driven deny", harness.ctx);
     expect(harness.ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "pi-supercompact",
       undefined,
@@ -2213,8 +2200,8 @@ describe("stable-schema runtime gates", () => {
     ]);
 
     await startRun(harness);
-    await harness.command().handler("agent-driven-deny", harness.ctx);
-    await harness.command().handler("agent-driven-allow", harness.ctx);
+    await harness.command().handler("agent-driven deny", harness.ctx);
+    await harness.command().handler("agent-driven allow", harness.ctx);
     harness.handlers.get("session_start")?.({ reason: "reload" }, harness.ctx);
     harness.handlers.get("session_shutdown")?.({}, harness.ctx);
 
@@ -2314,7 +2301,7 @@ describe("automatic supercompact", () => {
     expect(harness.messages(RUN_REQUEST_TYPE)[0].content).toContain(
       "started by itself (not user-requested)",
     );
-    await harness.command().handler("agent-driven-deny", harness.ctx);
+    await harness.command().handler("agent-driven deny", harness.ctx);
     await expect(requestList(harness)).resolves.toBeTruthy();
   });
 
@@ -2369,7 +2356,7 @@ describe("automatic supercompact", () => {
     });
     await disabledBySession
       .command()
-      .handler("auto-disable", disabledBySession.ctx);
+      .handler("auto-when-full off", disabledBySession.ctx);
     disabledBySession.triggerTurnEnd();
     expect(disabledBySession.messages(DECISION_REQUEST_TYPE)).toHaveLength(0);
 
@@ -2379,7 +2366,7 @@ describe("automatic supercompact", () => {
     });
     await enabledBySession
       .command()
-      .handler("auto-enable", enabledBySession.ctx);
+      .handler("auto-when-full on", enabledBySession.ctx);
     enabledBySession.setContextUsage({
       tokens: null,
       contextWindow: 100,
@@ -2396,6 +2383,54 @@ describe("automatic supercompact", () => {
     expect(enabledBySession.messages(RUN_REQUEST_TYPE)).toHaveLength(1);
   });
 
+  it("describes settings and activity, also with the footer hidden", async () => {
+    const harness = createHarness();
+    const run = (args: string) => harness.command().handler(args, harness.ctx);
+    const status = async () => {
+      await run("status");
+      return harness.ctx.ui.notify.mock.calls.at(-1)?.[0];
+    };
+    await run("status hide");
+
+    expect(await status()).toBe(
+      [
+        "Supercompact",
+        "Agent may compact: No, by default",
+        "Auto when full: Off, by default",
+        "Running now: Nothing",
+      ].join("\n"),
+    );
+    await run("agent-driven allow-once");
+    expect(await status()).toContain("Agent may compact: One time");
+    await run("agent-driven deny");
+    expect(await status()).toContain(
+      "Agent may compact: No, during this session",
+    );
+    await run("agent-driven allow");
+    await run("auto-when-full on");
+    expect(await status()).toContain(
+      "Agent may compact: Yes, during this session\nAuto when full: On, during this session (run at 80%, force at 90%)",
+    );
+    await run("run");
+    expect(await status()).toContain("Running now: The agent is wrapping up");
+    await run("force");
+    expect(await status()).toContain(
+      "Running now: Summarizing the full conversation",
+    );
+  });
+
+  it("says when a flag or a setting decides", async () => {
+    const harness = createHarness({
+      flags: { "supercompact-agent-allow": true },
+      globalConfig: JSON.stringify({ automatic: { enabled: true } }),
+    });
+    harness.handlers.get("session_start")?.({ reason: "startup" }, harness.ctx);
+    await harness.command().handler("status", harness.ctx);
+    expect(harness.ctx.ui.notify.mock.calls.at(-1)?.[0]).toContain(
+      "Agent may compact: Yes, by flag\nAuto when full: On, by settings",
+    );
+  });
+
   it("hides and shows the footer status", async () => {
     const harness = createHarness();
     const status = () => harness.ctx.ui.setStatus.mock.calls.at(-1)?.[1];
@@ -2403,23 +2438,21 @@ describe("automatic supercompact", () => {
     const start = (reason: string) =>
       harness.handlers.get("session_start")?.({ reason }, harness.ctx);
 
-    await run("agent-driven-allow");
-    expect(status()).toContain("agent-driven-allow");
+    await run("agent-driven allow");
+    expect(status()).toContain("agent-driven allow");
     await run("status hide");
     expect(status()).toBeUndefined();
-    await run("status");
-    expect(status()).toContain("agent-driven-allow");
     await run("status");
     expect(status()).toBeUndefined();
     start("reload");
     expect(status()).toBeUndefined();
     await run("status show");
-    expect(status()).toContain("agent-driven-allow");
+    expect(status()).toContain("agent-driven allow");
 
     await run("status hide");
     start("resume");
-    await run("agent-driven-allow");
-    expect(status()).toContain("agent-driven-allow");
+    await run("agent-driven allow");
+    expect(status()).toContain("agent-driven allow");
   });
 
   it("hides the footer status by setting", async () => {
@@ -2427,15 +2460,15 @@ describe("automatic supercompact", () => {
       globalConfig: JSON.stringify({ showStatus: false }),
     });
     const { setStatus } = harness.ctx.ui;
-    await harness.command().handler("agent-driven-allow", harness.ctx);
+    await harness.command().handler("agent-driven allow", harness.ctx);
     expect(setStatus.mock.calls.at(-1)?.[1]).toBeUndefined();
     await harness.command().handler("status show", harness.ctx);
-    expect(setStatus.mock.calls.at(-1)?.[1]).toContain("agent-driven-allow");
+    expect(setStatus.mock.calls.at(-1)?.[1]).toContain("agent-driven allow");
   });
 
   it("preserves live automatic overrides across reload and clears them otherwise", async () => {
     const harness = createHarness();
-    await harness.command().handler("auto-enable", harness.ctx);
+    await harness.command().handler("auto-when-full on", harness.ctx);
     harness.handlers.get("session_start")?.({ reason: "reload" }, harness.ctx);
     harness.setContextUsage({ tokens: 80, contextWindow: 100, percent: 80 });
     harness.triggerTurnEnd();

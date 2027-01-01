@@ -119,7 +119,7 @@ export function buildPickRequest(
     "",
     ...PICK_RULES,
     ...describeLastPlan(lastPlan),
-    "- Unclear choice: ask the user first. Nothing worth compacting, or the user drops it: say so, and don't call it.",
+    "- Unclear choice: ask the user first. Nothing worth compacting, or the user drops it: say so, and call it with empty `sections`.",
     "",
     ...describeList(source),
   ].join("\n");
@@ -146,7 +146,7 @@ export function buildRunRequest(
     "- If this needs the user, ask and wait, and don't compact yet.",
     "",
     "Then call `supercompact_section` once:",
-    "- `sections`: one, from 1 to the last number before the current topic. If that topic is long, cut inside it, after a finished step. If nothing is open, take everything.",
+    "- `sections`: one, from 1 to the last number before the current topic. If that topic is long, cut inside it, after a finished step. If nothing is open, take everything. If nothing is worth compacting, or the user drops it, say so and leave it empty.",
     "- `compactNext`, and tell the user in one line where you cut. Name the topic, not the number: only you see this list.",
     ...describeLastPlan(lastPlan),
     ...(continuation === "continue"

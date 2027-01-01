@@ -71,6 +71,12 @@ import {
 } from "./next-compaction.js";
 import { buildUndoChange } from "./section-undo.js";
 import {
+  COMMANDS,
+  completeCommand,
+  describeChoice,
+  USAGE,
+} from "./commands.js";
+import {
   buildSectionConfirmation,
   describeEnds,
   describeSizes,
@@ -125,8 +131,6 @@ const DEFAULT_PREPARE_AT_PERCENT = 80;
 const DEFAULT_FORCE_AT_PERCENT = 90;
 const INVALID_THRESHOLDS_MESSAGE =
   "automatic supercompact thresholds must be between 0 and 100, with prepareAtPercent below forceAtPercent";
-const USAGE =
-  "Usage: /supercompact [run [-c|--continue|-s|--stop] [extra context] | force [-c|--continue|-s|--stop] [extra context] | section [instructions] | section --agent [hint] | section --undo | auto-enable | auto-disable | agent-driven-allow | agent-driven-allow-once | agent-driven-deny | status [show|hide] | abort]";
 
 const SESSION_ENDED = new Error("The session ended.");
 
@@ -298,7 +302,7 @@ const SectionToolParameters = Type.Object(
           },
           { additionalProperties: false },
         ),
-        { minItems: 1, description: "Leave out to get the list" },
+        { description: "Leave out to get the list. Empty: compact nothing" },
       ),
     ),
     compactNext: Type.Optional(
@@ -1067,6 +1071,64 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
   const statusIsShown = (): boolean => choices.showStatus ?? showStatus;
 
+  const describeActivity = (): string => {
+    if (request) {
+      return request.phase === "checking"
+        ? "Checking the summary of the full conversation"
+        : request.phase === "compacting"
+          ? "Replacing the full conversation with its summary"
+          : "Summarizing the full conversation";
+    }
+    if (!sectionJob) return "Nothing";
+    return {
+      picking: sectionJob.run
+        ? "The agent is wrapping up before it compacts"
+        : "The agent is picking messages",
+      queued: "Summarizing messages",
+      summarizing: "Summarizing messages",
+      review: "A summary waits for you. Run /supercompact section to check it",
+      waiting: "A summary is ready, and replaces its messages soon",
+      applying: "A summary is ready, and replaces its messages soon",
+    }[sectionJob.state];
+  };
+
+  /** For the user. It does not depend on the footer. */
+  const describeStatus = (): string => {
+    const isAllowed = effectivePermission() === "allowed-noconfirm";
+    const isAutomatic = automaticEnabled();
+    const describeSource = (
+      isChoice: boolean,
+      isFlag: boolean,
+      isOn: boolean,
+    ): string =>
+      isChoice
+        ? "during this session"
+        : isFlag
+          ? "by flag"
+          : isOn
+            ? "by settings"
+            : "by default";
+    const permissionSource = describeSource(
+      choices.permission !== undefined,
+      isAllowedByFlag(),
+      isAllowed,
+    );
+    const automaticSource = describeSource(
+      choices.automatic !== undefined,
+      cliAutomaticOverride() !== undefined,
+      isAutomatic,
+    );
+    const { prepareAtPercent, forceAtPercent } = configuredAutomatic;
+    const unavailable = unavailableToolsMessage([SECTION_TOOL_NAME]);
+    return [
+      "Supercompact",
+      `Agent may compact: ${oneShotNoConfirmGrant ? "One time" : `${isAllowed ? "Yes" : "No"}, ${permissionSource}`}`,
+      `Auto when full: ${isAutomatic ? `On, ${automaticSource} (run at ${prepareAtPercent}%, force at ${forceAtPercent}%)` : `Off, ${automaticSource}`}`,
+      `Running now: ${describeActivity()}`,
+      ...(unavailable ? [unavailable] : []),
+    ].join("\n");
+  };
+
   /** Runs after every change of a supercompaction's state. */
   const updateStatus = (ctx: ExtensionContext): void => {
     if (!ctx.hasUI) return;
@@ -1074,10 +1136,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       sectionJob?.state === "picking" && sectionJob.run
         ? "Supercompact: Preparing... 🗜️ "
         : oneShotNoConfirmGrant
-          ? "Supercompact: agent-driven-allow-once 🗜️ "
+          ? "Supercompact: agent-driven allow-once 🗜️ "
           : effectivePermission() === "allowed-noconfirm" &&
               (choices.permission || isAllowedByFlag())
-            ? "Supercompact: agent-driven-allow 🗜️ "
+            ? "Supercompact: agent-driven allow 🗜️ "
             : undefined;
     ctx.ui.setStatus(STATUS_KEY, statusIsShown() ? status : undefined);
   };
@@ -1552,7 +1614,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return oneShotNoConfirmGrant ||
       effectivePermission() === "allowed-noconfirm"
       ? undefined
-      : "This needs the user's permission. The user can run /supercompact agent-driven-allow, /supercompact agent-driven-allow-once, or /supercompact section --agent. Do not retry; tell the user.";
+      : "This needs the user's permission. The user can run /supercompact agent-driven allow, /supercompact agent-driven allow-once, or /supercompact section --agent. Do not retry; tell the user.";
   };
 
   pi.registerTool({
@@ -1587,6 +1649,10 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
         }
         sectionList = { source, callId: toolCallId };
         return reply(buildList(source, readLastPlan(ctx)));
+      }
+      if (sections.length === 0) {
+        dropSectionJob(ctx);
+        return reply("Nothing is compacted.");
       }
       if (!sectionList) {
         throw new Error(
@@ -1627,14 +1693,14 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     if (choices.automatic === enabled) {
       notify(
         ctx,
-        `Automatic supercompact is already ${enabled ? "enabled" : "disabled"} for this live session.`,
+        `auto-when-full is already ${enabled ? "on" : "off"} during this session.`,
       );
       return;
     }
     choices.automatic = enabled;
     notify(
       ctx,
-      `Automatic supercompact is ${enabled ? "enabled" : "disabled"} for this live session.`,
+      `auto-when-full is ${enabled ? "on" : "off"} during this session.`,
     );
   };
 
@@ -1643,7 +1709,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     updateStatus(ctx);
     notify(
       ctx,
-      `The footer status is ${shown ? "shown" : "hidden"} for this live session.`,
+      `The footer status is ${shown ? "shown" : "hidden"} during this session.`,
     );
   };
 
@@ -1684,7 +1750,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
     updateStatus(ctx);
     if (canceledOneShotPermission) {
-      notify(ctx, "Pending one-shot agent-driven permission was canceled.");
+      notify(ctx, "The permission to compact one time was canceled.");
     }
   });
 
@@ -1703,7 +1769,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     applyConfiguredPolicy(ctx);
     updateStatus(ctx);
     if (canceledOneShotPermission) {
-      notify(ctx, "Pending one-shot agent-driven permission was canceled.");
+      notify(ctx, "The permission to compact one time was canceled.");
     }
   });
 
@@ -1852,16 +1918,13 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     return messages && { messages };
   });
 
-  pi.on("before_agent_start", (event) => {
+  // Pi adds the message right after the user's. Here, the run is certain. An
+  // earlier message could stay behind without one, as the last one in `/tree`.
+  pi.on("before_agent_start", (event, ctx) => {
     runPromptOptions = event.systemPromptOptions;
-  });
-
-  // Before the user's message, so that this is still the last one in `/tree`.
-  // Picking the hidden message there would put its text into the editor.
-  pi.on("input", (_event, ctx) => {
-    if (!ctx.isIdle()) return;
+    if (event.messageType !== "user") return;
     const message = createPermissionMessage(ctx);
-    if (message) pi.sendMessage(message, { triggerTurn: false });
+    return message && { message };
   });
 
   // The last event before a request, so it has the changes of other extensions.
@@ -2192,7 +2255,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
   const supersedeOneShotNoConfirmGrant = (ctx: ExtensionContext): void => {
     if (!clearOneShotNoConfirmGrant(ctx)) return;
-    notify(ctx, "Pending one-shot agent-driven permission was canceled.");
+    notify(ctx, "The permission to compact one time was canceled.");
   };
 
   const startForce = (
@@ -2257,8 +2320,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     notifyPermission(
       ctx,
       alreadyAllowed
-        ? "Agent-driven supercompaction requests are already allowed for this live session."
-        : "Agent-driven supercompaction requests are allowed for this live session.",
+        ? "The agent may already compact during this session."
+        : "The agent may compact during this session.",
     );
   };
 
@@ -2266,23 +2329,19 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     if (request || sectionJob?.state === "picking") {
       notify(
         ctx,
-        "A supercompaction is already active; one-shot agent-driven permission was not armed.",
+        "A compaction is already under way. Allow the next one after it.",
         "warning",
       );
       return;
     }
     if (oneShotNoConfirmGrant) {
-      notify(
-        ctx,
-        "One-shot agent-driven permission is already armed.",
-        "warning",
-      );
+      notify(ctx, "The agent may already compact one time.", "warning");
       return;
     }
     if (effectivePermission() === "allowed-noconfirm") {
       notify(
         ctx,
-        "Agent-driven supercompaction requests are already allowed by the effective configured or live-session permission; one-shot permission was not armed.",
+        "The agent may already compact during this session.",
         "warning",
       );
       return;
@@ -2290,10 +2349,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
     oneShotNoConfirmGrant = { id: createId() };
     updateStatus(ctx);
-    notifyPermission(
-      ctx,
-      "One-shot agent-driven permission is armed for the next valid supercompaction request.",
-    );
+    notifyPermission(ctx, "The agent may compact one time.");
   };
 
   const denyAgentRequests = (ctx: ExtensionContext): void => {
@@ -2305,13 +2361,13 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     updateStatus(ctx);
 
     if (canceledOneShotPermission) {
-      notify(ctx, "Pending one-shot agent-driven permission was canceled.");
+      notify(ctx, "The permission to compact one time was canceled.");
     }
     notifyPermission(
       ctx,
       wasAlreadyDenied
-        ? "Agent-driven supercompaction requests are already denied."
-        : "Agent-driven supercompaction requests are denied for this live session.",
+        ? "The agent already may not compact during this session."
+        : "The agent may not compact during this session.",
     );
   };
 
@@ -2357,7 +2413,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     notify(
       ctx,
       hadOneShotPermission && !hadRequest
-        ? "Pending one-shot agent-driven permission was canceled."
+        ? "The permission to compact one time was canceled."
         : "Supercompaction was aborted before native compaction began.",
     );
     if (shouldAbortAgentTurn) ctx.abort();
@@ -2945,7 +3001,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       if (summary.openPoints && run && !(reviewSections && job.commandCtx)) {
         notify(
           ctx,
-          "The checker still objects to the summary. Its latest version is used. To bring the messages back, run /supercompact section --undo.",
+          "The checker still objects to the summary. Its latest version is used. To bring the messages back, run /supercompact undo.",
           "warning",
         );
       }
@@ -3180,13 +3236,30 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     }
   };
 
+  /** Why a command cannot change sections now, if so. */
+  const findCommandObstacle = (ctx: ExtensionContext): string | undefined => {
+    if (ctx.mode !== "tui") return "This needs Pi's terminal interface.";
+    if (!sectionJob) return undefined;
+    const progress = {
+      picking: "The agent is still picking a section.",
+      queued: "A section is still being summarized.",
+      summarizing: "A section is still being summarized.",
+      review:
+        "An earlier section waits for you. To check it, run /supercompact section.",
+      waiting: "The summary is applied at the agent's next step.",
+      applying: "The summary is applied at the agent's next step.",
+    }[sectionJob.state];
+    return `${progress} To cancel it, run /supercompact abort.`;
+  };
+
   const undoSection = async (ctx: ExtensionCommandContext): Promise<void> => {
-    if (!ctx.isIdle() || supercompactionIsActive()) {
-      notify(
-        ctx,
-        "Wait for the agent to finish before bringing back a section.",
-        "error",
-      );
+    const obstacle =
+      findCommandObstacle(ctx) ??
+      (!ctx.isIdle() || supercompactionIsActive()
+        ? "Wait for the agent to finish before bringing back a section."
+        : undefined);
+    if (obstacle) {
+      notify(ctx, obstacle, "error");
       return;
     }
     const problem = await navigateToChange(ctx, () => {
@@ -3211,241 +3284,117 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     ctx: ExtensionCommandContext,
   ): Promise<void> => {
     const agent = /^--agent(?:\s+([\s\S]*))?$/.exec(args);
-    if (ctx.mode !== "tui") {
-      notify(ctx, "Section compaction needs Pi's terminal interface.", "error");
-    } else if (!sectionJob) {
-      if (args === "--undo") await undoSection(ctx);
-      else if (agent) letAgentPickSection(agent[1]?.trim() ?? "", ctx);
-      else await pickSection(args, ctx);
-    } else if (sectionJob.state === "review" && !args.startsWith("--")) {
+    if (sectionJob?.state === "review" && !agent && ctx.mode === "tui") {
       await confirmSections(sectionJob);
-    } else {
-      const progress = {
-        picking: "The agent is still picking a section.",
-        queued: "A section is still being summarized.",
-        summarizing: "A section is still being summarized.",
-        review:
-          "An earlier section waits for you. To check it, run /supercompact section.",
-        waiting: "The summary is applied at the agent's next step.",
-        applying: "The summary is applied at the agent's next step.",
-      }[sectionJob.state];
-      notify(ctx, `${progress} To cancel it, run /supercompact abort.`);
+      return;
     }
+    const obstacle = findCommandObstacle(ctx);
+    if (obstacle) notify(ctx, obstacle, ctx.mode === "tui" ? "info" : "error");
+    else if (agent) letAgentPickSection(agent[1]?.trim() ?? "", ctx);
+    else await pickSection(args, ctx);
   };
 
-  const showContextEditor = async (
+  const choose = async <Item extends { name: string; description: string }>(
     title: string,
-    ctx: ExtensionContext,
-  ): Promise<string | undefined> => ctx.ui.editor(title, "");
+    items: Item[],
+    ctx: ExtensionCommandContext,
+  ): Promise<Item | undefined> => {
+    if (!ctx.hasUI) {
+      notify(ctx, USAGE, "error");
+      return undefined;
+    }
+    const choice = await ctx.ui.select(title, items.map(describeChoice));
+    return items.find((item) => describeChoice(item) === choice);
+  };
 
   const showCommandMenu = async (
     ctx: ExtensionCommandContext,
   ): Promise<void> => {
-    if (!ctx.hasUI) {
-      notify(
-        ctx,
-        `The supercompact menu requires TUI or RPC mode. ${USAGE}`,
-        "error",
-      );
+    const command = await choose("Supercompact", COMMANDS, ctx);
+    if (!command) return;
+    if (command.name !== "run" && command.name !== "force") {
+      await runCommand(command.name, "", ctx);
+      return;
+    }
+    const instructions = await ctx.ui.editor(
+      "Optional instructions for the summary",
+      "",
+    );
+    if (instructions === undefined) return;
+    if (command.name === "run")
+      startRun(instructions, ctx, { commandCtx: ctx });
+    else startForce(instructions, ctx);
+  };
+
+  const runCommand = async (
+    name: string,
+    args: string,
+    ctx: ExtensionCommandContext,
+  ): Promise<void> => {
+    const command = COMMANDS.find((item) => item.name === name);
+    if (name === "run" || name === "force") {
+      const parsed = parseCommandArguments(args);
+      if (!parsed) {
+        notify(ctx, USAGE, "error");
+      } else if (name === "run") {
+        startRun(parsed.extraContext, ctx, {
+          commandCtx: ctx,
+          continuation: parsed.continuationOverride,
+        });
+      } else {
+        startForce(
+          parsed.extraContext,
+          ctx,
+          false,
+          parsed.continuationOverride,
+        );
+      }
+      return;
+    }
+    if (name === "section" && !/^--(?!agent(\s|$))/.test(args)) {
+      await compactSection(args, ctx);
+      return;
+    }
+    if (!args && (name === "agent-driven" || name === "auto-when-full")) {
+      const option = await choose(name, command?.options ?? [], ctx);
+      if (option) await runCommand(name, option.name, ctx);
       return;
     }
 
-    const run = "Compact everything before the current topic";
-    const force = "Force a full compaction now, with Pi's compaction";
-    const section = "Compact a section";
-    const allow = "Allow agent-driven requests for this session";
-    const allowOnce = "Allow the next agent-driven request";
-    const deny = "Deny agent-driven supercompaction requests for this session";
-    const automatic = automaticEnabled()
-      ? "Disable automatic supercompact for this session"
-      : "Enable automatic supercompact for this session";
-    const abort = "Abort the active supercompaction";
-    const cancel = "Cancel";
-    const choice = await ctx.ui.select("Supercompact", [
-      run,
-      force,
-      section,
-      allow,
-      allowOnce,
-      deny,
-      automatic,
-      abort,
-      cancel,
-    ]);
-
-    if (choice === run) {
-      const extraContext = await showContextEditor(
-        "Optional context for the preparation and the summary",
-        ctx,
-      );
-      if (extraContext !== undefined) {
-        startRun(extraContext, ctx, { commandCtx: ctx });
-      }
-    } else if (choice === force) {
-      const extraContext = await showContextEditor(
-        "Optional extra context for the super-summary",
-        ctx,
-      );
-      if (extraContext !== undefined) startForce(extraContext, ctx);
-    } else if (choice === section) {
-      await compactSection("", ctx);
-    } else if (choice === allow) {
-      allowAgentRequests(ctx);
-    } else if (choice === allowOnce) {
-      allowAgentRequestsOnce(ctx);
-    } else if (choice === deny) {
-      denyAgentRequests(ctx);
-    } else if (choice === automatic) {
-      setAutomaticMode(!automaticEnabled(), ctx);
-    } else if (choice === abort) {
-      abortSupercompact(ctx);
+    switch (`${name} ${args}`.trim().toLowerCase()) {
+      case "abort":
+        return abortSupercompact(ctx);
+      case "agent-driven allow":
+        return allowAgentRequests(ctx);
+      case "agent-driven allow-once":
+        return allowAgentRequestsOnce(ctx);
+      case "agent-driven deny":
+        return denyAgentRequests(ctx);
+      case "auto-when-full off":
+        return setAutomaticMode(false, ctx);
+      case "auto-when-full on":
+        return setAutomaticMode(true, ctx);
+      case "status":
+        return notify(ctx, describeStatus());
+      case "status hide":
+        return setStatusShown(false, ctx);
+      case "status show":
+        return setStatusShown(true, ctx);
+      case "undo":
+        return undoSection(ctx);
+      default:
+        notify(ctx, USAGE, "error");
     }
   };
 
   pi.registerCommand("supercompact", {
-    description: "Prepare, force, abort, or manage supercompaction",
-    getArgumentCompletions: (prefix) => {
-      // The completion value replaces the full argument prefix, so it must
-      // include the subcommand, not just the flag token.
-      const flagMatch = /^(run|force)\s+(-{1,2}\S*)$/.exec(prefix);
-      if (flagMatch) {
-        const flags = ["-c", "--continue", "-s", "--stop"].filter((flag) =>
-          flag.startsWith(flagMatch[2]),
-        );
-        const descriptions: Record<string, string> = {
-          "-c": "Shorthand for --continue",
-          "--continue": "First option; override continuation to continue",
-          "-s": "Shorthand for --stop",
-          "--stop": "First option; override continuation to stop",
-        };
-        return flags.length === 0
-          ? null
-          : flags.map((flag) => ({
-              value: `${flagMatch[1]} ${flag}`,
-              label: flag,
-              description: descriptions[flag],
-            }));
-      }
-
-      const commands = [
-        {
-          value: "run",
-          label: "run [-c | --continue | -s | --stop]",
-          description:
-            "Prepare, then compact everything before the current topic",
-        },
-        {
-          value: "force",
-          label: "force [-c | --continue | -s | --stop]",
-          description: "Compact now, with Pi's compaction and no preparation",
-        },
-        {
-          value: "section",
-          label: "section [instructions]",
-          description: "Pick a part of the conversation and compact only that",
-        },
-        {
-          value: "section --agent",
-          label: "section --agent [hint]",
-          description: "Let the agent pick the part to compact",
-        },
-        {
-          value: "section --undo",
-          description: "Bring back the last compacted section",
-        },
-        {
-          value: "auto-enable",
-          description: "Enable automatic supercompaction",
-        },
-        {
-          value: "auto-disable",
-          description: "Disable automatic supercompaction",
-        },
-        {
-          value: "agent-driven-allow",
-          description: "Allow autonomous agent-driven supercompaction",
-        },
-        {
-          value: "agent-driven-allow-once",
-          description: "Allow a single autonomous agent-driven supercompaction",
-        },
-        {
-          value: "agent-driven-deny",
-          description: "Stop the agent from compacting by itself",
-        },
-        {
-          value: "status",
-          description: "Show or hide the footer status",
-        },
-        { value: "status show", description: "Show the footer status" },
-        { value: "status hide", description: "Hide the footer status" },
-        {
-          value: "abort",
-          description: "Cancel supercompaction",
-        },
-      ];
-      const matches = commands.filter((command) =>
-        command.value.startsWith(prefix),
-      );
-      return matches.length === 0
-        ? null
-        : matches.map(({ value, label, description }) => ({
-            value,
-            label: label ?? value,
-            description,
-          }));
-    },
+    description: "Summarize parts of the conversation to free up context",
+    getArgumentCompletions: completeCommand,
     handler: async (args, ctx) => {
-      const trimmed = args.trim();
-      if (!trimmed) {
-        await showCommandMenu(ctx);
-        return;
-      }
-
-      const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
-      const action = match?.[1]?.toLowerCase();
-      const remainder = match?.[2]?.trim() ?? "";
-
-      if (action === "run" || action === "force") {
-        const parsed = parseCommandArguments(remainder);
-        if (!parsed) {
-          notify(ctx, USAGE, "error");
-          return;
-        }
-        if (action === "run") {
-          startRun(parsed.extraContext, ctx, {
-            commandCtx: ctx,
-            continuation: parsed.continuationOverride,
-          });
-        } else {
-          startForce(
-            parsed.extraContext,
-            ctx,
-            false,
-            parsed.continuationOverride,
-          );
-        }
-      } else if (action === "section") {
-        await compactSection(remainder, ctx);
-      } else if (action === "auto-enable" && !remainder) {
-        setAutomaticMode(true, ctx);
-      } else if (action === "auto-disable" && !remainder) {
-        setAutomaticMode(false, ctx);
-      } else if (action === "agent-driven-allow" && !remainder) {
-        allowAgentRequests(ctx);
-      } else if (action === "agent-driven-allow-once" && !remainder) {
-        allowAgentRequestsOnce(ctx);
-      } else if (action === "agent-driven-deny" && !remainder) {
-        denyAgentRequests(ctx);
-      } else if (action === "status" && !remainder) {
-        setStatusShown(!statusIsShown(), ctx);
-      } else if (action === "status" && /^(show|hide)$/i.test(remainder)) {
-        setStatusShown(remainder.toLowerCase() === "show", ctx);
-      } else if (action === "abort" && !remainder) {
-        abortSupercompact(ctx);
-      } else {
-        notify(ctx, USAGE, "error");
-      }
+      const [, name, rest = ""] =
+        /^(\S+)(?:\s+([\s\S]*))?$/.exec(args.trim()) ?? [];
+      if (name) await runCommand(name.toLowerCase(), rest.trim(), ctx);
+      else await showCommandMenu(ctx);
     },
   });
 }

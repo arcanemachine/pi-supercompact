@@ -38,16 +38,16 @@ pi -e ./src/index.ts
 ## Commands
 
 ```text
-/supercompact                                                     menu
-/supercompact run [-c|--continue|-s|--stop] [extra context]       compact everything before the current topic
-/supercompact section [instructions]                              pick a part and compact only that
-/supercompact section --agent [hint]                              let the agent pick
-/supercompact section --undo                                      bring back what was compacted last
-/supercompact force [-c|--continue|-s|--stop] [extra context]     compact at once, with Pi's compaction
-/supercompact abort                                               cancel
-/supercompact agent-driven-allow|agent-driven-allow-once|agent-driven-deny
-/supercompact auto-enable|auto-disable
-/supercompact status [show|hide]
+/supercompact                                            menu
+/supercompact abort                                      cancel a compaction
+/supercompact agent-driven allow|allow-once|deny         whether the agent may compact on its own
+/supercompact auto-when-full off|on                      compact when the context is nearly full
+/supercompact force [--continue|--stop] [instructions]   summarize the full conversation now
+/supercompact run [--continue|--stop] [instructions]     wrap up, and summarize earlier topics
+/supercompact section [instructions]                     pick messages to replace with a summary
+/supercompact section --agent [hint]                     let the agent pick them
+/supercompact status [hide|show]                         settings and activity, or the footer
+/supercompact undo                                       bring the original messages back
 ```
 
 ### Compact everything before the current topic
@@ -58,7 +58,7 @@ pi -e ./src/index.ts
 ```
 
 1. The agent wraps up: it rereads the plans and docs that apply, fixes what is out of date, and finishes authorized work that needs no input from you. If it needs you, it asks and waits.
-2. It picks where the current topic starts, and tells you. If nothing is open, it takes everything.
+2. It picks where the current topic starts, and tells you. If nothing is open, it takes everything. If nothing is worth compacting, it says so, and nothing changes.
 3. In the background, one side conversation writes the summary of everything before that, and another checks it. They settle the checker's points in up to three rounds. You and the agent can go on meanwhile.
 4. The summary replaces those messages, between two steps of the agent if it is working. If it has stopped, it is told to go on with unfinished work.
 
@@ -105,22 +105,22 @@ Each number in the agent's list is a message of yours with all responses to it. 
 
 ### Let the agent compact by itself
 
-After `/supercompact agent-driven-allow`, or with the matching [settings](#configuration) or flag, the agent can compact finished parts whenever it sees fit. It cannot pick about the latest 20k tokens. `reviewSections` does not apply to these.
+After `/supercompact agent-driven allow`, or with the matching [settings](#configuration) or flag, the agent can compact finished parts whenever it sees fit. It cannot pick about the latest 20k tokens. `reviewSections` does not apply to these.
 
-- `agent-driven-allow-once` allows it one time. It is used up once the agent has picked, and by `run`, `force` and `abort`.
-- `agent-driven-deny` stops it, also if the settings allow it.
+- `agent-driven allow-once` allows it one time. It is used up once the agent has picked, and by `run`, `force` and `abort`.
+- `agent-driven deny` stops it, also if the settings allow it.
 
-The choice holds for the live session, also after `/reload` (`agent-driven-allow-once` does not), but not in a new, resumed or forked one. When it changes, a hidden line tells the agent with your next message. With a permission from the settings or a flag, that comes with the first one.
+The choice holds for the live session, also after `/reload` (`agent-driven allow-once` does not), but not in a new, resumed or forked one. When it changes, a hidden line tells the agent with your next message. With a permission from the settings or a flag, that comes with the first one.
 
 With each compaction, the agent also says when to compact next (`compactNext`), or that it knows of no signal. It gets its own words back afterwards, and is reminded of them when it compacts again. So the plan does not depend on what a summary keeps. If you use `force`, the last plan is carried over. It is also told how much smaller its context is.
 
 ### Bring back a section
 
 ```text
-/supercompact section --undo
+/supercompact undo
 ```
 
-`--undo` gives the agent the original messages of the last compacted section again, also after `run`. Run it again for the one before. Unlike going back with `/tree`, it keeps everything that came later. It does not work once a full compaction has replaced the messages.
+`undo` gives the agent the original messages of the last compacted section again, also after `run`. Run it again for the one before. Unlike going back with `/tree`, it keeps everything that came later. It does not work once a full compaction has replaced the messages.
 
 ### Compact at once
 
@@ -135,7 +135,7 @@ With each compaction, the agent also says when to compact next (`compactNext`), 
 2. It writes the summary in the session. Side conversations check it, unless [`checkSummary`](#configuration) is `false`.
 3. Pi replaces the conversation with that summary, and keeps the latest messages (`compaction.keepRecentTokens` in Pi's settings).
 
-You cannot go on meanwhile. If you write something during the check, the agent handles that first, and then it starts over, without another check. If writer and checker do not agree, or the check fails, the latest version is used, with a warning. If the summary has no `Next action`, Pi writes its own as well. `section --undo` does not work here, but you can go back in `/tree`.
+You cannot go on meanwhile. If you write something during the check, the agent handles that first, and then it starts over, without another check. If writer and checker do not agree, or the check fails, the latest version is used, with a warning. If the summary has no `Next action`, Pi writes its own as well. `undo` does not work here, but you can go back in `/tree`.
 
 Before Pi's compaction begins, `Escape` or `/supercompact abort` cancels. During the check, only the command does.
 
@@ -146,7 +146,7 @@ Off by default. When enabled, the extension looks at the context after each step
 - At `prepareAtPercent` (80% by default), it starts the same as `run`.
 - At `forceAtPercent` (90%), it starts the same as `force`, also if the agent is still preparing. It does not interrupt a compaction that you started, or one whose summary is being written.
 
-Each is tried once, until the context is below `prepareAtPercent` again. Automatic compaction needs no permission for the agent, and `abort` cancels it. `auto-enable` and `auto-disable` override the setting for the live session, also after `/reload`.
+Each is tried once, until the context is below `prepareAtPercent` again. Automatic compaction needs no permission for the agent, and `abort` cancels it. `auto-when-full on` and `auto-when-full off` override the setting for the live session, also after `/reload`.
 
 Pi's own automatic compaction stays on as a fallback. To turn that off, set `compaction.enabled` to `false` in Pi's settings. Then nothing rescues a session that is too full.
 
@@ -183,7 +183,7 @@ In the `pi-supercompact` namespace of Pi's `settings.json`, global (`~/.pi/agent
 - `automatic` is off unless `enabled` is `true`. Both percentages must be above 0 and below 100, with `prepareAtPercent` below `forceAtPercent`.
 - `reviewSections` (default `false`) asks you before the summary of a section, or of `run`, replaces anything.
 - `checkSummary` (default `true`): set it to `false` to use the summary of `force` as the agent wrote it. The others are always checked.
-- `showStatus` (default `true`): set it to `false` to hide the footer status. `/supercompact status [show|hide]` changes it for the live session.
+- `showStatus` (default `true`): set it to `false` to hide the footer status. `/supercompact status hide` and `status show` change it for the live session. `/supercompact status` tells you the same and more, also when it is hidden.
 
 With an invalid value, a warning is shown, and the agent may not compact by itself.
 

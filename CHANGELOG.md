@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.21.0 - 2027-01-01
+
+- **Changed:** clearer commands. The menu shows only the commands first, in alphabetical order, and the options of a command after a space. The old names are gone:
+  - `agent-driven-allow`, `agent-driven-allow-once`, `agent-driven-deny` → `agent-driven allow`, `allow-once`, `deny`
+  - `auto-enable`, `auto-disable` → `auto-when-full on`, `off`
+  - `section --undo` → `undo`
+- **Changed:** `/supercompact status` tells you whether the agent may compact, whether it happens automatically, and what is running. It no longer switches the footer status; `status hide` and `status show` do.
+- Shorter texts in the menu and in the messages about permissions.
+- Fix "The agent is preparing supercompaction" staying on screen when the agent found nothing worth compacting.
+- Fix a hidden line for the agent staying behind as the last entry in `/tree` when your message was not sent, for example without a login.
+
 ## 0.20.0 - 2026-12-31
 
 - **Changed:** `/supercompact run` and the automatic preparation now work like a section: the agent prepares and picks where the current topic starts, and a checked summary replaces everything before that. It runs in the background, and `/supercompact section --undo` brings the messages back. 0.19.0 is the last version where they used Pi's compaction.
