@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.24.0 - 2027-01-01
+
+- A compacted section becomes one line in the chat right away, in its original place, and a short message says that the compaction is complete. Before, its messages stayed until the next compaction, with the `[section compacted]` row below newer messages. To keep them on screen, set `hideCompacted` to `false`.
+- The chat does not move while you have scrolled up to read: the section collapses once you are back at the bottom.
+
 ## 0.23.0 - 2027-01-01
 
 - The agent can cancel a compaction that it started itself, for example when you tell it to wait. One that you started with a command is still yours to stop, with `/supercompact abort`.

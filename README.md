@@ -84,11 +84,11 @@ Earlier summaries by Pi's own compaction stay in front, since only Pi can replac
 
 If they do not agree, nothing is replaced yet. Run `/supercompact section` again to see what is still disputed, together with the section's first and last message and its size before and after. You can then apply the summary, read or edit it first, or discard it. `Escape` keeps it for later. To decide about every summary this way, set [`reviewSections`](#configuration) to `true`.
 
-Afterwards, a `[section compacted]` row shows the result. `Ctrl+O` opens the summary.
+In the chat, one line then takes the place of the section: `[section compacted]`, with its first and last message. `Ctrl+O` opens the summary. If you have scrolled up to read, this waits until you are back at the bottom.
 
 The list first shows how full the context was at each message. Once one is marked, it shows how large the section would be if it ended at each of the others. `Tab` also lists the agent's messages, to start or stop within a long run; each then counts by itself. Token counts are estimates: characters / 4, scaled so that the whole conversation matches the context size that the provider last reported.
 
-The original messages stay in the session and on screen, and only the model stops seeing them. In saved sessions, the summary tells the agent where to look them up if a detail is missing. To get them back, see [below](#bring-back-a-section). Commands you ran with `!`, branch summaries, and an earlier compaction summary are not replaced.
+The original messages stay in the session, and Pi's `/tree` still lists them. In saved sessions, the summary tells the agent where to look them up if a detail is missing. To get them back, see [below](#bring-back-a-section). Commands you ran with `!`, branch summaries, and an earlier compaction summary are not replaced.
 
 Both side conversations use the session's model and its prompt cache, cannot run tools, and leave only their token usage in the session. They see the conversation as it was when you picked the section. What you add later stays as it is. If the section itself is gone by then, for example after `/tree` or a full compaction, nothing is replaced. A summary that is not applied yet is lost when the session ends or on `/reload`. If `/tree` is open while a section is replaced, it still shows the conversation as it was: choosing your old position goes back to before the compaction. The next request after a section compaction is cached only up to the section, so small sections are rarely worth it.
 
@@ -185,7 +185,7 @@ In the `pi-supercompact` namespace of Pi's `settings.json`, global (`~/.pi/agent
 - `reviewSections` (default `false`) asks you before the summary of a section, or of `run`, replaces anything.
 - `checkSummary` (default `true`): set it to `false` to use the summary of `force` as the agent wrote it. The others are always checked.
 - `showStatus` (default `true`): set it to `false` to hide the footer status. `/supercompact status hide` and `status show` change it for the live session. `/supercompact status` tells you the same and more, also when it is hidden.
-- `hideCompacted` (default `true`): at each compaction, sections from earlier ones shrink to one line in the chat, which keeps long sessions fast. `Ctrl+O` shows their summaries. The messages stay in the session, and Pi's `/tree` still lists them. Only the display changes, so you can set it to `false` and `/reload` to see everything again. Pi has no official way to do this: if an update of Pi breaks it, all messages are shown.
+- `hideCompacted` (default `true`): show one line in the chat in place of each compacted section, which also keeps long sessions fast. Only the display changes, so you can set it to `false` and `/reload` to see everything again. Pi has no official way to do this: if an update of Pi breaks it, all messages are shown.
 
 With an invalid value, a warning is shown, and the agent may not compact by itself.
 

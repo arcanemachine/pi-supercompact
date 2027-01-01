@@ -969,6 +969,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   const chatView = createChatView();
   /** Sections applied during a run, until the chat can be shown anew. */
   let newlyApplied = 0;
+  /** Some are not collapsed yet. */
+  let chatIsBehind = false;
 
   let request: SupercompactRequest | undefined;
   /** Shown by Pi's expandable compaction row, so the reply need not repeat it. */
@@ -2210,8 +2212,11 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   const showNewlyApplied = (ctx: ExtensionContext): void => {
     const applied = newlyApplied;
     newlyApplied = 0;
+    if (applied > 0) chatIsBehind = true;
+    if (!chatIsBehind || chatView.isScrolledUp()) return;
+    chatIsBehind = false;
     // Showing the chat anew removes the notification.
-    if (applied > 0 && chatView.refresh()) notifyApplied(ctx, applied);
+    if (chatView.refresh() && applied > 0) notifyApplied(ctx, applied);
   };
   pi.on("turn_start", (_event, ctx) => showNewlyApplied(ctx));
 
@@ -2828,8 +2833,8 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
       notify(
         ctx,
         applied === 1
-          ? "Section compacted. The agent now sees the summary."
-          : `${applied} sections compacted. The agent now sees the summaries.`,
+          ? "Compaction complete. The agent now sees the summary."
+          : `Compaction complete. The agent now sees the summaries of ${applied} sections.`,
       );
     }
   };
@@ -2938,10 +2943,13 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
 
     const message = createAppliedMessage(job, all, true);
     job.state = "applying";
+    chatView.setApplying(true);
     const problem = await navigateToChange(commandCtx, () => all);
+    chatView.setApplying(false);
     if (sectionJob !== job) return;
     if (!problem) {
       dropSectionJob(ctx);
+      chatIsBehind = chatView.isScrolledUp();
       // Takes the place of Pi's "Navigated to selected point".
       notifyApplied(ctx, all.changes.length);
       if (job.agentGoesOn) {

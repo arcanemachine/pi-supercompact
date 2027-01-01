@@ -20,13 +20,12 @@ const show = (entries: SessionEntry[]) =>
   hideCompactedEntries(entries).map(({ id }) => id);
 
 describe("hideCompactedEntries", () => {
-  it("keeps the latest compaction in full", () => {
-    const entries = [...messages("a", "b"), section("S", "a", "b")];
+  it("changes nothing without a compacted section", () => {
+    const entries = messages("a", "b");
     expect(hideCompactedEntries(entries)).toBe(entries);
-    expect(hideCompactedEntries(messages("a"))).toHaveLength(1);
   });
 
-  it("puts the marker of an older one in the place of its messages", () => {
+  it("puts the marker in the place of the messages", () => {
     const entries = [
       ...messages("a", "b", "c", "d"),
       section("S", "b", "c"),
@@ -34,7 +33,7 @@ describe("hideCompactedEntries", () => {
       section("T", "e"),
       ...messages("g"),
     ];
-    expect(show(entries)).toEqual(["a", "S", "d", "e", "f", "T", "g"]);
+    expect(show(entries)).toEqual(["a", "S", "d", "T", "f", "g"]);
     expect(hideCompactedEntries(entries)[1]).toMatchObject({
       data: { isHidden: true, summary: "of S" },
     });
@@ -42,20 +41,13 @@ describe("hideCompactedEntries", () => {
     expect(entries[4]).not.toHaveProperty("data.isHidden");
   });
 
-  it("treats sections that were compacted together as one compaction", () => {
+  it("gives each of several sections its own place", () => {
     const entries = [
       ...messages("a", "b", "c"),
       section("S", "a"),
       section("T", "c"),
     ];
-    expect(show(entries)).toEqual(["a", "b", "c", "S", "T"]);
-    expect(show([...entries, ...messages("d"), section("U", "d")])).toEqual([
-      "S",
-      "b",
-      "T",
-      "d",
-      "U",
-    ]);
+    expect(show(entries)).toEqual(["S", "b", "T"]);
   });
 
   it("shows one line for a section that holds the summary of an earlier one", () => {
@@ -67,7 +59,7 @@ describe("hideCompactedEntries", () => {
       ...messages("d"),
       section("U", "d"),
     ];
-    expect(show(entries)).toEqual(["T", "d", "U"]);
+    expect(show(entries)).toEqual(["T", "U"]);
     // Not the summary of S, with which it begins.
     expect(hideCompactedEntries(entries)[0]).toMatchObject({
       data: { from: "S", summary: "of T" },
@@ -83,7 +75,7 @@ describe("hideCompactedEntries", () => {
       ...messages("e"),
       section("U", "e"),
     ];
-    expect(show(entries)).toEqual(["T", "d", "e", "U"]);
+    expect(show(entries)).toEqual(["T", "d", "U"]);
   });
 
   it("hides what extensions noted in between, and keeps what the agent still has", () => {
@@ -98,7 +90,7 @@ describe("hideCompactedEntries", () => {
       entry("c"),
       section("T", "c"),
     ];
-    expect(show(entries)).toEqual(["S", "bash", "later", "c", "T"]);
+    expect(show(entries)).toEqual(["S", "bash", "later", "T"]);
   });
 
   it("shows the messages of an undone section, and those of the one before it", () => {
@@ -108,19 +100,15 @@ describe("hideCompactedEntries", () => {
       ...messages("b"),
       section("T", "b"),
     ];
-    expect(show(entries)).toEqual(["S", "b", "T"]);
-    expect(show([...entries, undo("x", "T")])).toEqual([
-      "a",
-      "S",
-      "b",
-      "T",
-      "x",
-    ]);
+    expect(show(entries)).toEqual(["S", "T"]);
+    const undone = [...entries, undo("x", "T")];
+    expect(show(undone)).toEqual(["S", "b", "x"]);
+    expect(show([...undone, undo("y", "S")])).toEqual(["a", "b", "x", "y"]);
   });
 
   it("leaves a marker alone when a full compaction took the messages", () => {
-    const entries = [section("S", "gone"), entry("b"), section("T", "b")];
-    expect(show(entries)).toEqual(["S", "b", "T"]);
+    const entries = [section("S", "gone"), entry("b")];
+    expect(show(entries)).toEqual(["S", "b"]);
   });
 });
 
@@ -161,10 +149,38 @@ describe("createChatView", () => {
     mode.streamingComponent = undefined;
     expect(view.refresh()).toBe(true);
     expect(view.refresh()).toBe(false);
+    // As many as before are hidden now, but others.
+    mode.entries = [...newer, undo("x", "T")];
+    expect(view.refresh()).toBe(true);
     expect(drawn).toEqual([
-      ["a", "S", "b"],
-      ["S", "b", "T"],
+      ["S", "b"],
+      ["S", "T"],
+      ["S", "b", "x"],
     ]);
+  });
+
+  it("holds back what is being applied while the user is scrolled up", () => {
+    const view = createChatView(prototype);
+    const mode = createMode(older);
+    mode.ui = { isFollowingOutput: false };
+    mode.renderSessionEntries(mode.entries);
+    expect(view.isScrolledUp()).toBe(true);
+    mode.entries = newer;
+    view.setApplying(true);
+    mode.renderSessionEntries(mode.entries);
+    view.setApplying(false);
+    mode.ui = { isFollowingOutput: true };
+    expect(view.isScrolledUp()).toBe(false);
+    expect(view.refresh()).toBe(true);
+    expect(drawn).toEqual([
+      ["S", "b"],
+      ["S", "b", "T"],
+      ["S", "T"],
+    ]);
+    // Opening another session collapses all of its sections.
+    mode.ui = { isFollowingOutput: false };
+    mode.renderSessionEntries([entry("x"), section("X", "x")]);
+    expect(drawn.at(-1)).toEqual(["X"]);
   });
 
   it("switches between both views, and remembers the setting for a reload", () => {
@@ -179,10 +195,10 @@ describe("createChatView", () => {
     mode.renderSessionEntries(newer);
     next.setHidesCompacted(true);
     expect(drawn).toEqual([
-      ["S", "b", "T"],
+      ["S", "T"],
       ["a", "S", "b", "T"],
       ["a", "S", "b", "T"],
-      ["S", "b", "T"],
+      ["S", "T"],
     ]);
   });
 

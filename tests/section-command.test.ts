@@ -39,7 +39,7 @@ const OBJECTED = "The cause: missing.\n\nNot agreed";
 /** The writer and the checker use up their rounds. */
 const NEVER_AGREED = [1, 2, 3].flatMap(() => [WRITTEN, OBJECTED]);
 const REVIEW = { "pi-supercompact": { reviewSections: true } };
-const APPLIED = "Section compacted. The agent now sees the summary.";
+const APPLIED = "Compaction complete. The agent now sees the summary.";
 
 const USAGE = {
   input: 1,
@@ -326,7 +326,7 @@ describe("section command", () => {
     );
   });
 
-  it("shrinks an older section in the chat once the next one is applied", async () => {
+  it("shows one line in the chat for a section once it is applied", async () => {
     const prototype = InteractiveMode.prototype as any;
     const native = prototype.renderSessionEntries;
     const draw = vi.fn((_entries: any[]) => {});
@@ -339,32 +339,48 @@ describe("section command", () => {
         replies: [1, 2, 3].flatMap(() => [WRITTEN, AGREED]),
       });
       const { ctx, session, emit } = harness;
+      const ui = { isFollowingOutput: true };
       const mode = Object.create(prototype, {
+        ui: { value: ui },
         sessionManager: { value: session },
         rebuildChatFromMessages: {
           value: () => mode.renderSessionEntries(session.buildContextEntries()),
         },
       });
-      await harness.summarize();
-      mode.rebuildChatFromMessages();
       const shown = () => JSON.stringify(draw.mock.lastCall?.[0]);
-      expect(shown()).toContain("second request");
+      mode.rebuildChatFromMessages();
+      // While the user has scrolled up, nothing collapses.
+      ui.isFollowingOutput = false;
+      ctx.navigateTree.mockImplementationOnce(async (id: string) => {
+        session.branch(id);
+        mode.rebuildChatFromMessages();
+        return { cancelled: false };
+      });
+      await harness.summarize();
+      emit("turn_start");
+      expect(shown()).toContain('"content":"second request"');
+      ui.isFollowingOutput = true;
+      ctx.ui.notify.mockClear();
+      emit("turn_start");
+      expect(draw).toHaveBeenCalledTimes(3);
+      expect(shown()).not.toContain('"content":"second request"');
+      expect(ctx.ui.notify).not.toHaveBeenCalled();
+      draw.mockClear();
 
       harness.keys.splice(0, Infinity, HOME, ENTER, ENTER);
       await harness.run();
       isIdle = false;
       await new Promise((done) => setTimeout(done, 5));
       await harness.endTurn();
-      expect(draw).toHaveBeenCalledTimes(1);
+      expect(draw).not.toHaveBeenCalled();
       ctx.ui.notify.mockClear();
       emit("turn_start");
-      expect(draw).toHaveBeenCalledTimes(2);
-      expect(shown()).not.toContain('"content":"second request"');
-      expect(shown()).toContain("first request");
+      expect(draw).toHaveBeenCalledTimes(1);
+      expect(shown()).not.toContain('"content":"first request"');
       // Showing the chat anew has removed it.
       expect(ctx.ui.notify).toHaveBeenCalledWith(APPLIED, "info");
       emit("turn_start");
-      expect(draw).toHaveBeenCalledTimes(2);
+      expect(draw).toHaveBeenCalledTimes(1);
 
       // After the last step of a run, Pi comes first.
       harness.keys.splice(0, Infinity, HOME, DOWN, DOWN, ENTER, ENTER);
@@ -374,9 +390,9 @@ describe("section command", () => {
       await new Promise((done) => setTimeout(done, 5));
       await harness.endTurn();
       emit("agent_settled");
-      expect(draw).toHaveBeenCalledTimes(2);
+      expect(draw).toHaveBeenCalledTimes(1);
       await new Promise((done) => setTimeout(done, 5));
-      expect(draw).toHaveBeenCalledTimes(3);
+      expect(draw).toHaveBeenCalledTimes(2);
 
       emit("session_shutdown");
       expect(prototype.renderSessionEntries).toBe(draw);
@@ -1967,7 +1983,7 @@ describe("section command", () => {
       expect(harness.ctx.navigateTree).not.toHaveBeenCalled();
       expect(harness.sendMessage).not.toHaveBeenCalled();
       expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith(
-        "2 sections compacted. The agent now sees the summaries.",
+        "Compaction complete. The agent now sees the summaries of 2 sections.",
         "info",
       );
     });
