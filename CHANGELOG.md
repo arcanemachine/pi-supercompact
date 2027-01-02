@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.24.1 - 2027-01-01
+
+- Accept `automatic` settings without `enabled`, such as only `prepareAtPercent`. Before, this turned off all settings of the extension, with a warning about wrong thresholds. Automatic compaction stays off unless `enabled` is `true`.
+- Say "by settings" in `/supercompact status` also when a setting turned something off.
+
 ## 0.24.0 - 2027-01-01
 
 - A compacted section becomes one line in the chat right away, in its original place, and a short message says that the compaction is complete. Before, its messages stayed until the next compaction, with the `[section compacted]` row below newer messages. To keep them on screen, set `hideCompacted` to `false`.

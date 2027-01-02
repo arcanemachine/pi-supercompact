@@ -743,6 +743,7 @@ describe("configuration and live-session permission", () => {
         true,
       ),
     ).toEqual({
+      isSet: { permission: true, automatic: true },
       permission: "allowed-noconfirm",
       automatic: {
         enabled: true,
@@ -766,21 +767,27 @@ describe("configuration and live-session permission", () => {
     ).toBe("allowed-noconfirm");
   });
 
-  it("requires enabled when automatic settings have no inherited value", () => {
+  it("keeps automatic compaction off, and the other settings, when only a threshold is set", () => {
     expect(
       resolveConfiguredPolicy(
-        { "pi-supercompact": { automatic: { prepareAtPercent: 70 } } },
+        {
+          "pi-supercompact": {
+            agentRequestsAllowed: true,
+            automatic: { prepareAtPercent: 70 },
+          },
+        },
         {},
         false,
       ),
     ).toEqual({
-      permission: "denied",
+      isSet: { permission: true, automatic: false },
+      permission: "allowed-noconfirm",
       automatic: {
         enabled: false,
-        prepareAtPercent: 80,
+        prepareAtPercent: 70,
         forceAtPercent: 90,
       },
-      reviewSections: true,
+      reviewSections: false,
       checkSummary: true,
       showStatus: true,
       hideCompacted: true,
@@ -825,6 +832,7 @@ describe("configuration and live-session permission", () => {
         true,
       ),
     ).toEqual({
+      isSet: { permission: false, automatic: false },
       permission: "denied",
       automatic: {
         enabled: false,
@@ -2431,6 +2439,21 @@ describe("automatic supercompact", () => {
     await harness.command().handler("status", harness.ctx);
     expect(harness.ctx.ui.notify.mock.calls.at(-1)?.[0]).toContain(
       "Agent may compact: Yes, by flag\nAuto when full: On, by settings",
+    );
+
+    const turnedOff = createHarness({
+      globalConfig: JSON.stringify({
+        agentRequestsAllowed: false,
+        automatic: { enabled: false },
+      }),
+    });
+    turnedOff.handlers.get("session_start")?.(
+      { reason: "startup" },
+      turnedOff.ctx,
+    );
+    await turnedOff.command().handler("status", turnedOff.ctx);
+    expect(turnedOff.ctx.ui.notify.mock.calls.at(-1)?.[0]).toContain(
+      "Agent may compact: No, by settings\nAuto when full: Off, by settings",
     );
   });
 

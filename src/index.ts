@@ -288,6 +288,8 @@ interface AutomaticPolicy {
 }
 
 interface ConfiguredPolicy {
+  /** What the settings decide, as opposed to the defaults. */
+  isSet: { permission: boolean; automatic: boolean };
   permission: AgentPermission;
   automatic: AutomaticPolicy;
   /** Ask before a section is replaced. */
@@ -479,6 +481,7 @@ function readAgentRequestConfig(
 /** For settings that cannot be used: allow nothing that the user may have ruled out. */
 function strictConfiguredPolicy(): ConfiguredPolicy {
   return {
+    isSet: { permission: false, automatic: false },
     permission: "denied",
     automatic: {
       enabled: false,
@@ -509,9 +512,6 @@ function mergeConfiguredPolicy(
 function policyFromConfig(
   config: RawConfiguredPolicy,
 ): ConfiguredPolicy | undefined {
-  if (config.automatic && config.automatic.enabled === undefined) {
-    return undefined;
-  }
   const automatic = {
     enabled: config.automatic?.enabled ?? false,
     prepareAtPercent:
@@ -529,6 +529,10 @@ function policyFromConfig(
     return undefined;
   }
   return {
+    isSet: {
+      permission: config.allowed !== undefined,
+      automatic: config.automatic?.enabled !== undefined,
+    },
     permission:
       config.allowed === true
         ? config.agentRequestsRequireConfirmation
@@ -976,6 +980,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   /** Shown by Pi's expandable compaction row, so the reply need not repeat it. */
   let latestCompactionSummaries: string[] = [];
   let configuredPermission: AgentPermission = "denied";
+  let configuredIsSet = { permission: false, automatic: false };
   let configuredAutomatic: AutomaticPolicy = {
     enabled: false,
     prepareAtPercent: DEFAULT_PREPARE_AT_PERCENT,
@@ -1148,24 +1153,24 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
     const describeSource = (
       isChoice: boolean,
       isFlag: boolean,
-      isOn: boolean,
+      isSet: boolean,
     ): string =>
       isChoice
         ? "during this session"
         : isFlag
           ? "by flag"
-          : isOn
+          : isSet
             ? "by settings"
             : "by default";
     const permissionSource = describeSource(
       choices.permission !== undefined,
       isAllowedByFlag(),
-      isAllowed,
+      configuredIsSet.permission,
     );
     const automaticSource = describeSource(
       choices.automatic !== undefined,
       cliAutomaticOverride() !== undefined,
-      isAutomatic,
+      configuredIsSet.automatic,
     );
     const { prepareAtPercent, forceAtPercent } = configuredAutomatic;
     const unavailable = unavailableToolsMessage([SECTION_TOOL_NAME]);
@@ -1308,6 +1313,7 @@ export default function supercompactExtension(pi: ExtensionAPI): void {
   const applyConfiguredPolicy = (ctx: ExtensionContext): void => {
     const policy = loadConfiguredPolicy(ctx);
     configuredPermission = policy.permission;
+    configuredIsSet = policy.isSet;
     configuredAutomatic = policy.automatic;
     reviewSections = policy.reviewSections;
     checkSummary = policy.checkSummary;

@@ -94,7 +94,7 @@ Settings live under `pi-supercompact` in `~/.pi/agent/settings.json` (global) an
 | ---------------------------------- | ------- | ------- | -------------------------------------------------------------------------------------------------------- |
 | `agentRequestsAllowed`             | boolean | `false` | Let the agent compact finished sections by itself                                                        |
 | `agentRequestsRequireConfirmation` | boolean | `false` | Legacy setting; if `true`, disables agent-driven compaction regardless of `agentRequestsAllowed`         |
-| `automatic.enabled`                | boolean | `false` | Enable automatic compaction (required whenever `automatic` is present)                                   |
+| `automatic.enabled`                | boolean | `false` | Enable automatic compaction                                   |
 | `automatic.prepareAtPercent`       | number  | `80`    | Context percentage that triggers `run` (`0 < prepareAtPercent < forceAtPercent < 100`)                   |
 | `automatic.forceAtPercent`         | number  | `90`    | Context percentage that triggers `force` (`0 < prepareAtPercent < forceAtPercent < 100`)                 |
 | `reviewSections`                   | boolean | `false` | Require confirmation before applying summaries from TUI `section`, `section --agent`, or `run` commands  |
